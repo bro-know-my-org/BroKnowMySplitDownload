@@ -2,6 +2,8 @@ mod cache;
 mod download;
 mod forward;
 mod proxy;
+mod share;
+mod share_policy;
 mod tls;
 
 use std::{net::SocketAddr, path::PathBuf, str::FromStr};
@@ -95,6 +97,12 @@ enum Command {
     },
     /// Run a reverse proxy for a fixed upstream origin.
     Serve {
+        /// Share active anonymous downloads via a private temporary directory.
+        #[arg(long)]
+        coalesce_dir: Option<PathBuf>,
+        /// Aggregate temporary payload budget in MiB.
+        #[arg(long, default_value_t = 1024, requires = "coalesce_dir")]
+        coalesce_mib: u32,
         /// Defaults to 127.0.0.1:8080.
         #[arg(long)]
         listen: Option<SocketAddr>,
@@ -297,7 +305,11 @@ async fn execute(
             forward::serve(Engine::new(config)?, listen, endpoint).await
         }
         Command::Serve {
-            listen, upstream, ..
+            listen,
+            upstream,
+            coalesce_dir,
+            coalesce_mib,
+            ..
         } => {
             let listen = listen
                 .or(proxy.listen)
@@ -310,7 +322,10 @@ async fn execute(
                     .parse()
                     .context("invalid proxy.upstream")?,
             };
-            proxy::serve(Engine::new(config)?, listen, upstream).await
+            let pool = coalesce_dir
+                .map(|dir| share::Pool::new(dir, coalesce_mib))
+                .transpose()?;
+            proxy::serve(Engine::new(config)?, listen, upstream, pool).await
         }
     }
 }

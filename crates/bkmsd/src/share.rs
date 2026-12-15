@@ -1,0 +1,276 @@
+//! One ordered upstream writer, independent readers of its flushed prefix.
+use crate::share_policy;
+use anyhow::{Result, ensure};
+use bkmsd_core::{Body, Engine};
+use bytes::Bytes;
+use http::{HeaderMap, Request, Response};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::{Body as _, Frame, Incoming};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tempfile::NamedTempFile;
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
+    task::spawn_blocking,
+};
+
+#[derive(Clone)]
+pub struct Pool {
+    dir: PathBuf,
+    budget: Arc<Semaphore>,
+    active: Arc<Mutex<HashMap<String, watch::Sender<State>>>>,
+}
+
+struct Spool {
+    file: NamedTempFile,
+    headers: HeaderMap,
+    len: u64,
+    demand: watch::Sender<u64>,
+    _reservation: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+enum State {
+    Pending,
+    Bypass,
+    Ready(Arc<Spool>, u64),
+}
+
+struct Flight {
+    pool: Pool,
+    key: String,
+    tx: watch::Sender<State>,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.unregister()
+    }
+}
+impl Flight {
+    fn unregister(&self) {
+        let mut active = self.pool.active.lock().unwrap();
+        if active
+            .get(&self.key)
+            .is_some_and(|s| s.same_channel(&self.tx))
+        {
+            active.remove(&self.key);
+        }
+    }
+}
+
+impl Pool {
+    pub fn new(dir: PathBuf, mib: u32) -> Result<Self> {
+        ensure!(
+            mib > 0 && mib as usize <= Semaphore::MAX_PERMITS,
+            "invalid shared spool budget"
+        );
+        std::fs::create_dir_all(&dir)?;
+        NamedTempFile::new_in(&dir)?;
+        Ok(Self {
+            dir,
+            budget: Arc::new(Semaphore::new(mib as usize)),
+            active: Default::default(),
+        })
+    }
+
+    pub async fn forward(&self, engine: &Engine, req: Request<Incoming>) -> Result<Response<Body>> {
+        let Some(key) = share_policy::key(&req).filter(|_| req.body().is_end_stream()) else {
+            return engine.forward(req).await;
+        };
+        let (mut rx, original) = {
+            let mut active = self.active.lock().unwrap();
+            if let Some(tx) = active.get(&key).filter(|tx| !tx.is_closed()) {
+                (tx.subscribe(), None)
+            } else {
+                let (tx, rx) = watch::channel(State::Pending);
+                active.insert(key.clone(), tx.clone());
+                let flight = Flight {
+                    pool: self.clone(),
+                    key,
+                    tx,
+                };
+                let engine = engine.clone();
+                let uri = req.uri().clone();
+                let headers = req.headers().clone();
+                let (send, original) = oneshot::channel();
+                tokio::spawn(async move {
+                    // Every waiting request and streaming body owns one receiver.
+                    // An upstream error closes the channel, never replays the prefix.
+                    tokio::select! {
+                        _ = flight.tx.closed() => {}
+                        _ = async {
+                            let res = engine.get(uri, headers).await?;
+                            flight.publish(res, send).await
+                        } => {}
+                    }
+                });
+                (rx, Some(original))
+            }
+        };
+        let state = rx.wait_for(|s| !matches!(s, State::Pending)).await?.clone();
+        if let State::Ready(spool, _) = state {
+            return spool.response(rx).await;
+        }
+        // Non-shareable metadata: only the initiator may use the original response.
+        match original {
+            Some(res) => Ok(res.await?),
+            None => engine.forward(req).await,
+        }
+    }
+}
+
+impl Flight {
+    async fn publish(
+        &self,
+        res: Response<Body>,
+        original: oneshot::Sender<Response<Body>>,
+    ) -> Result<()> {
+        let reserved = share_policy::length(&res).and_then(|len| {
+            let units = u32::try_from(len.div_ceil(1 << 20)).ok()?;
+            Some((
+                len,
+                self.pool
+                    .budget
+                    .clone()
+                    .try_acquire_many_owned(units)
+                    .ok()?,
+            ))
+        });
+        let Some((len, permit)) = reserved else {
+            let _ = original.send(res);
+            self.tx.send_replace(State::Bypass);
+            return Ok(());
+        };
+        let dir = self.pool.dir.clone();
+        let (file, writer) = spawn_blocking(move || {
+            let file = NamedTempFile::new_in(dir)?;
+            let writer = file.reopen()?;
+            std::io::Result::Ok((file, writer))
+        })
+        .await??;
+        let mut writer = File::from_std(writer);
+        let (parts, mut body) = res.into_parts();
+        let (demand, mut requested) = watch::channel(0);
+        let spool = Arc::new(Spool {
+            file,
+            headers: parts.headers,
+            len,
+            demand,
+            _reservation: permit,
+        });
+        let mut end = 0;
+        loop {
+            // Bound read-ahead by the fastest consumer, even if all readers pause.
+            requested.wait_for(|&n| end <= n).await?;
+            let Some(frame) = body.frame().await else {
+                break;
+            };
+            let data = frame?
+                .into_data()
+                .map_err(|_| anyhow::anyhow!("unexpected trailers"))?;
+            ensure!(data.len() as u64 <= len - end, "oversized shared response");
+            writer.write_all(&data).await?;
+            writer.flush().await?;
+            end += data.len() as u64;
+            if end < len {
+                self.tx.send_replace(State::Ready(spool.clone(), end));
+            } else {
+                break;
+            }
+        }
+        ensure!(end == len, "truncated shared response");
+        // A subsequent request must revalidate even if old readers remain.
+        self.unregister();
+        self.tx.send_replace(State::Ready(spool, end));
+        Ok(())
+    }
+}
+
+impl Spool {
+    async fn response(self: Arc<Self>, mut rx: watch::Receiver<State>) -> Result<Response<Body>> {
+        let source = self.clone();
+        let mut file = File::from_std(spawn_blocking(move || source.file.reopen()).await??);
+        let headers = self.headers.clone();
+        let stream = async_stream::try_stream! {
+            let mut pos = 0;
+            while pos < self.len {
+                let end = match rx.wait_for(|s| matches!(s, State::Ready(_, end) if *end > pos)).await.map(|s| s.clone())? {
+                    State::Ready(_, end) => end,
+                    _ => unreachable!(),
+                };
+                while pos < end {
+                    let mut buf = vec![0; (end - pos).min(65536) as usize];
+                    file.read_exact(&mut buf).await?;
+                    pos += buf.len() as u64;
+                    yield Frame::data(Bytes::from(buf));
+                }
+                self.demand.send_if_modified(|n| {
+                    if pos <= *n {return false;}
+                    *n = pos;
+                    true
+                });
+            }
+        };
+        let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
+        *response.headers_mut() = headers;
+        Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn short_writer_fails_waiting_readers_and_releases_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::new(dir.path().into(), 1).unwrap();
+        let (tx, mut rx) = watch::channel(State::Pending);
+        let flight = Flight {
+            pool: pool.clone(),
+            key: "test".into(),
+            tx,
+        };
+        let res = Response::builder()
+            .header("etag", "\"v1\"")
+            .header("content-length", 10)
+            .body(
+                http_body_util::Full::new(Bytes::from_static(b"abc"))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        let writer = tokio::spawn(async move { flight.publish(res, oneshot::channel().0).await });
+        let state = rx
+            .wait_for(|s| matches!(s, State::Ready(..)))
+            .await
+            .unwrap()
+            .clone();
+        let State::Ready(spool, _) = state else {
+            unreachable!()
+        };
+        let mut other = spool
+            .clone()
+            .response(rx.clone())
+            .await
+            .unwrap()
+            .into_body();
+        let mut reader = spool.response(rx).await.unwrap().into_body();
+        assert_eq!(pool.budget.available_permits(), 0);
+        for body in [&mut reader, &mut other] {
+            let prefix = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(prefix, "abc");
+            assert!(body.frame().await.unwrap().is_err());
+        }
+        assert!(writer.await.unwrap().is_err());
+        drop((reader, other));
+        assert_eq!(pool.budget.available_permits(), 1);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+}

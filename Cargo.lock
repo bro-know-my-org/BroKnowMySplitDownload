@@ -97,6 +97,7 @@ name = "bkmsd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
  "bkmsd-core",
  "bytes",
  "clap",

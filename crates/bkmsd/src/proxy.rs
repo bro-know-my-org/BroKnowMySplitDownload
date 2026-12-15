@@ -1,3 +1,4 @@
+use crate::share::Pool;
 use std::{convert::Infallible, net::SocketAddr};
 
 use anyhow::{Result, ensure};
@@ -9,7 +10,12 @@ use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::{net::TcpListener, task::JoinSet};
 
-pub async fn serve(engine: Engine, listen: SocketAddr, upstream: Uri) -> Result<()> {
+pub async fn serve(
+    engine: Engine,
+    listen: SocketAddr,
+    upstream: Uri,
+    pool: Option<Pool>,
+) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
         "proxy requires a loopback address"
@@ -17,10 +23,15 @@ pub async fn serve(engine: Engine, listen: SocketAddr, upstream: Uri) -> Result<
     validate_origin(&upstream)?;
     let listener = TcpListener::bind(listen).await?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
-    run(engine, listener, upstream).await
+    run(engine, listener, upstream, pool).await
 }
 
-async fn run(engine: Engine, listener: TcpListener, upstream: Uri) -> Result<()> {
+async fn run(
+    engine: Engine,
+    listener: TcpListener,
+    upstream: Uri,
+    pool: Option<Pool>,
+) -> Result<()> {
     // Dropping serve cancels active connections and their in-flight response bodies.
     let mut connections = JoinSet::new();
     loop {
@@ -32,10 +43,11 @@ async fn run(engine: Engine, listener: TcpListener, upstream: Uri) -> Result<()>
                 if engine.config().progressive && engine.config().accelerate {
                     let _ = socket2::SockRef::from(&socket).set_send_buffer_size(128 * 1024);
                 }
+                let pool = pool.clone();
                 let engine = engine.clone();
                 let upstream = upstream.clone();
                 connections.spawn(async move {
-                    let service = service_fn(|request| handle(&engine, &upstream, request));
+                    let service = service_fn(|request| route(&engine, &upstream, request, pool.as_ref()));
                     // A client disconnect or upstream body error ends just this connection.
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(socket), service)
@@ -98,16 +110,31 @@ fn map_request<B>(origin: &Uri, request: &mut Request<B>) -> Result<(), StatusCo
 pub(crate) async fn handle(
     engine: &Engine,
     origin: &Uri,
+    request: Request<Incoming>,
+) -> Result<Response<Either<Body, Empty<Bytes>>>, Infallible> {
+    route(engine, origin, request, None).await
+}
+
+async fn route(
+    engine: &Engine,
+    origin: &Uri,
     mut request: Request<Incoming>,
+    pool: Option<&Pool>,
 ) -> Result<Response<Either<Body, Empty<Bytes>>>, Infallible> {
     let status = match map_request(origin, &mut request) {
         Err(status) => status,
-        Ok(()) => match engine.forward(request).await {
-            Ok(response) if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
-                return Ok(response.map(Either::Left));
+        Ok(()) => {
+            let result = match pool {
+                Some(pool) => pool.forward(engine, request).await,
+                None => engine.forward(request).await,
+            };
+            match result {
+                Ok(response) if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
+                    return Ok(response.map(Either::Left));
+                }
+                _ => StatusCode::BAD_GATEWAY,
             }
-            _ => StatusCode::BAD_GATEWAY,
-        },
+        }
     };
     let mut response = Response::new(Either::Right(Empty::new()));
     *response.status_mut() = status;
@@ -188,7 +215,12 @@ mod tests {
         let upstream = format!("http://{}", origin.local_addr()?).parse()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let server = tokio::spawn(run(Engine::new(Default::default())?, listener, upstream));
+        let server = tokio::spawn(run(
+            Engine::new(Default::default())?,
+            listener,
+            upstream,
+            None,
+        ));
         timeout(Duration::from_secs(5), async {
             let mut client = TcpStream::connect(addr).await?;
             client
