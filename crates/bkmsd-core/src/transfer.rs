@@ -116,11 +116,19 @@ impl Plan {
     ) -> impl futures_util::Stream<Item = Result<Segment>> + Send {
         async_stream::try_stream! {
             let cfg = &self.engine.config;
-            let width = cfg.concurrency.min(cfg.window_size / cfg.segment_size);
+            let limit = cfg.concurrency.min(cfg.window_size / cfg.segment_size);
+            let mut width = if cfg.progressive { limit.min(2) } else { limit };
+            let start = span.start;
+            let mut delivered = 0u64;
             let mut queue = VecDeque::new();
             while !span.is_empty() || !queue.is_empty() {
                 while !span.is_empty() && queue.len() < width {
-                    let end = span.end.min(span.start.saturating_add(cfg.segment_size as u64));
+                    let size = if cfg.progressive && span.start == start {
+                        cfg.segment_size.min(256 * 1024)
+                    } else {
+                        cfg.segment_size
+                    };
+                    let end = span.end.min(span.start.saturating_add(size as u64));
                     let len = (end - span.start) as u32;
                     let memory = self.engine.memory.clone();
                     // Never block the consumer of the head on later reservations.
@@ -136,7 +144,14 @@ impl Plan {
                     span.start = end;
                 }
                 if let Some(head) = queue.pop_front() {
-                    yield head.await??;
+                    let segment = head.await??;
+                    delivered += segment.bytes.len() as u64;
+                    yield segment;
+                    // This resumes only on the next poll, never on worker completion.
+                    // A tiny first frame alone should not open the whole window.
+                    if width < limit && delivered >= cfg.segment_size as u64 {
+                        width = limit.min(if width == 2 { 3 } else { width * 2 });
+                    }
                 }
             }
         }

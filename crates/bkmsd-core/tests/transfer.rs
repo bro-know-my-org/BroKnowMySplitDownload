@@ -266,3 +266,45 @@ async fn weak_etag_fallback_accounts_for_the_probe() {
     );
     assert_eq!(stats.probe_bytes.load(Relaxed), 1);
 }
+
+#[tokio::test]
+async fn progressive_range_starts_small_and_only_grows_on_demand() {
+    let start = 137;
+    let len = 16 * SEG + start;
+    let origin = Origin::start(len, Fault::None).await;
+    let client = Engine::new(Config {
+        threshold: 1,
+        progressive: true,
+        segment_size: 4 * SEG,
+        concurrency: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(RANGE, format!("bytes={start}-").parse().unwrap());
+    let response = client
+        .get(origin.url.parse().unwrap(), headers)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first.len(), SEG);
+    // Wait for the second worker to finish without polling another frame.
+    timeout(LIMIT, async {
+        while origin.records().iter().map(|r| r.sent).sum::<usize>() < 5 * SEG + 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(origin.records().len(), 3);
+    let expected = content(len);
+    assert_eq!(&first[..], &expected[start..start + SEG]);
+    let tail = body.collect().await.unwrap().to_bytes();
+    assert_eq!(&tail[..], &expected[start + SEG..]);
+    assert_eq!(
+        origin.records().iter().map(|r| r.sent).sum::<usize>(),
+        len - start + 1
+    );
+}

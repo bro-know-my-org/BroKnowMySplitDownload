@@ -32,20 +32,32 @@ async fn consume(engine: &Engine, origin: &Origin, reader: Reader, expected: &[u
     let mut received = 0;
     while let Some(frame) = body.frame().await {
         let data = frame.unwrap().into_data().unwrap();
-        hash.update(&data);
-        received += data.len();
+        let crosses_limit = received < PART && received + data.len() >= PART;
+        let take = if crosses_limit {
+            PART - received
+        } else {
+            data.len()
+        };
+        hash.update(&data[..take]);
+        received += take;
+        let suffix = (take < data.len()).then(|| data.slice(take..));
         drop(data);
         match reader {
             Reader::Slow => sleep(Duration::from_millis(20)).await,
-            Reader::Paused | Reader::Cancel if received == PART => {
+            Reader::Paused | Reader::Cancel if crosses_limit => {
                 sleep(Duration::from_millis(250)).await;
                 let sent: usize = origin.records().iter().map(|r| r.sent).sum();
                 assert!(sent <= received + WINDOW + 1);
                 if matches!(reader, Reader::Cancel) {
+                    // The entire frame came from the origin, but only its prefix was read.
                     break;
                 }
             }
             _ => {}
+        }
+        if let Some(suffix) = suffix {
+            hash.update(&suffix);
+            received += suffix.len();
         }
     }
     drop(body);
@@ -59,46 +71,82 @@ async fn consume(engine: &Engine, origin: &Origin, reader: Reader, expected: &[u
     received
 }
 
-fn verify(origin: &Origin, reader: Reader, received: usize) {
+fn verify(origin: &Origin, reader: Reader, received: usize, progressive: bool) -> usize {
     let records = origin.records();
     let source: usize = records.iter().map(|r| r.sent).sum();
     let (probe, ranges) = records.split_first().unwrap();
     assert_eq!(probe.range.as_deref(), Some("bytes=0-0"));
     assert_eq!(probe.sent, 1);
-    let mut covered = [false; LEN / PART];
-    for record in ranges {
-        let index = (0..covered.len())
-            .find(|i| {
-                let start = i * PART;
-                record.range.as_ref() == Some(&format!("bytes={start}-{}", start + PART - 1))
-            })
-            .expect("unexpected source range");
-        assert!(!covered[index], "duplicate range {record:?}");
-        covered[index] = true;
-        assert!(record.sent <= PART);
-        if index * PART < received {
-            assert_eq!(record.sent, PART);
+    // Concurrent requests can arrive out of order. Check coverage in byte order.
+    let mut spans: Vec<_> = ranges
+        .iter()
+        .map(|record| {
+            let (start, end) = record
+                .range
+                .as_deref()
+                .unwrap()
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            (
+                start.parse::<usize>().unwrap(),
+                end.parse::<usize>().unwrap(),
+                record.sent,
+            )
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut covered = 0;
+    for (start, end, sent) in spans {
+        assert_eq!(start, covered, "gap, overlap or replay at {start}");
+        assert!(start <= end && end < LEN);
+        let size = end - start + 1;
+        if !progressive {
+            assert_eq!(size, PART);
+        } else if start == 0 {
+            assert!(size <= 256 * 1024);
         }
+        assert!(sent <= size);
+        if start < received {
+            assert_eq!(sent, size);
+        }
+        covered = end + 1;
     }
-    assert!(covered[..received / PART].iter().all(|&seen| seen));
+    assert!(covered >= received);
     let waste = source - received - probe.sent;
     eprintln!(
-        "{reader:?}: received={received} source={source} requests={} waste={waste}",
+        "progressive={progressive} {reader:?}: received={received} source={source} requests={} waste={waste}",
         records.len()
     );
     if matches!(reader, Reader::Cancel) {
-        assert!(waste <= WINDOW);
-        assert!(ranges.len() <= received / PART + WIDTH);
-        assert!(!covered[received / PART + WIDTH..].contains(&true));
+        if progressive {
+            assert!(waste <= 8 * 1024 * 1024);
+        } else {
+            assert!(waste <= WINDOW);
+            assert!(ranges.len() <= received / PART + WIDTH);
+            assert!(covered <= received + WINDOW);
+        }
     } else {
         assert_eq!(waste, 0);
     }
+    waste
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "release stress test with three simultaneous readers"]
 async fn delayed_end_amplification() {
+    let fixed = run(false).await;
+    let progressive = run(true).await;
+    assert!(
+        progressive < fixed,
+        "progressive waste {progressive} >= fixed waste {fixed}"
+    );
+}
+
+async fn run(progressive: bool) -> usize {
     let engine = Engine::new(Config {
+        progressive,
         concurrency: WIDTH,
         segment_size: PART,
         threshold: 1,
@@ -121,7 +169,7 @@ async fn delayed_end_amplification() {
     })
     .await
     .expect("readers stalled");
-    verify(&cancel, Reader::Cancel, a);
-    verify(&slow, Reader::Slow, b);
-    verify(&paused, Reader::Paused, c);
+    verify(&slow, Reader::Slow, b, progressive);
+    verify(&paused, Reader::Paused, c, progressive);
+    verify(&cancel, Reader::Cancel, a, progressive)
 }

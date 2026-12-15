@@ -29,6 +29,8 @@ const MIB: usize = 1 << 20;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub accelerate: bool,
+    /// Start with a short first span and grow the queue on downstream demand.
+    pub progressive: bool,
     pub concurrency: usize,
     pub threshold: u64,
     pub segment_size: usize,
@@ -38,6 +40,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             accelerate: true,
+            progressive: false,
             concurrency: 4,
             threshold: 16 << 20,
             segment_size: 2 * MIB,
@@ -115,6 +118,10 @@ fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
 }
 impl Engine {
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         ensure!(
             config.segment_size > 0
