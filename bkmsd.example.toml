@@ -1,0 +1,12 @@
+# bkmsd --config bkmsd.example.toml serve
+# Sizes accept integer bytes or strings with KiB, MiB, GiB, KB, MB or GB.
+[download]
+accelerate = true
+concurrency = 4
+segment_size = "2 MiB"
+threshold = "16 MiB"
+window_size = "16 MiB"
+
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "https://example.org"

@@ -1,0 +1,207 @@
+use std::{convert::Infallible, net::SocketAddr};
+
+use anyhow::{Result, ensure};
+use bkmsd_core::{Body, Engine};
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, Uri, header};
+use http_body_util::{Either, Empty};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use tokio::{net::TcpListener, task::JoinSet};
+
+pub async fn serve(engine: Engine, listen: SocketAddr, upstream: Uri) -> Result<()> {
+    ensure!(
+        listen.ip().is_loopback(),
+        "proxy requires a loopback address"
+    );
+    validate_origin(&upstream)?;
+    let listener = TcpListener::bind(listen).await?;
+    eprintln!("Listening on http://{}", listener.local_addr()?);
+    run(engine, listener, upstream).await
+}
+
+async fn run(engine: Engine, listener: TcpListener, upstream: Uri) -> Result<()> {
+    // Dropping serve cancels active connections and their in-flight response bodies.
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (socket, _) = accepted?;
+                let engine = engine.clone();
+                let upstream = upstream.clone();
+                connections.spawn(async move {
+                    let service = service_fn(|request| handle(&engine, &upstream, request));
+                    // A client disconnect or upstream body error ends just this connection.
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+fn validate_origin(uri: &Uri) -> Result<()> {
+    ensure!(
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+            && uri.path() == "/"
+            && uri.query().is_none(),
+        "upstream must be an HTTP(S) origin without credentials, path or query"
+    );
+    // http::Uri accepts some invalid ports as part of the authority.
+    let authority = uri.authority().unwrap().as_str();
+    ensure!(
+        authority == uri.host().unwrap() || uri.port_u16().is_some(),
+        "invalid upstream port"
+    );
+    Ok(())
+}
+
+fn map_request<B>(origin: &Uri, request: &mut Request<B>) -> Result<(), StatusCode> {
+    if request.method() == Method::CONNECT {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if request.headers().contains_key(header::UPGRADE)
+        || request
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .any(|value| {
+                value
+                    .as_bytes()
+                    .split(|&b| b == b',')
+                    .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+            })
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let target = request.uri();
+    if target.scheme().is_some() || target.authority().is_some() || !target.path().starts_with('/')
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Replace only the raw path and query. URL joining could reinterpret // as a host.
+    let mut parts = origin.clone().into_parts();
+    parts.path_and_query = target.path_and_query().cloned();
+    *request.uri_mut() = Uri::from_parts(parts).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(())
+}
+
+async fn handle(
+    engine: &Engine,
+    origin: &Uri,
+    mut request: Request<Incoming>,
+) -> Result<Response<Either<Body, Empty<Bytes>>>, Infallible> {
+    let status = match map_request(origin, &mut request) {
+        Err(status) => status,
+        Ok(()) => match engine.forward(request).await {
+            Ok(response) if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
+                return Ok(response.map(Either::Left));
+            }
+            _ => StatusCode::BAD_GATEWAY,
+        },
+    };
+    let mut response = Response::new(Either::Right(Empty::new()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_http_origins_are_accepted() {
+        for origin in ["http://localhost", "https://[::1]:8443/"] {
+            validate_origin(&origin.parse().unwrap()).unwrap();
+        }
+        for origin in [
+            "/",
+            "ftp://example.org",
+            "http://name@example.org",
+            "http://example.org/base",
+            "http://example.org/?key",
+            "http://example.org:99999",
+        ] {
+            assert!(
+                validate_origin(&origin.parse().unwrap()).is_err(),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_raw_target_and_passthrough_semantics() {
+        let origin = "https://origin.test:8443".parse().unwrap();
+        let mut request = Request::post("//other.test/a%2Fb?x=1&x=%26")
+            .header(header::HOST, "other.test")
+            .header(header::IF_MATCH, "\"tag\"")
+            .body("payload")
+            .unwrap();
+        map_request(&origin, &mut request).unwrap();
+        assert_eq!(
+            request.uri(),
+            "https://origin.test:8443//other.test/a%2Fb?x=1&x=%26"
+        );
+        assert_eq!(request.method(), Method::POST);
+        assert_eq!(request.headers()[header::IF_MATCH], "\"tag\"");
+        assert_eq!(*request.body(), "payload");
+    }
+
+    #[test]
+    fn rejects_proxy_forms_and_protocol_switches() {
+        let origin = "http://origin.test".parse().unwrap();
+        for builder in [
+            Request::get("http://other.test/a"),
+            Request::get("other.test:443"),
+            Request::options("*"),
+            Request::connect("other.test:443"),
+            Request::get("/").header(header::UPGRADE, "websocket"),
+            Request::get("/")
+                .header(header::CONNECTION, "close")
+                .header(header::CONNECTION, "keep-alive, UpGrade"),
+        ] {
+            assert!(map_request(&origin, &mut builder.body(()).unwrap()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_pending_upstream_request() -> Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+            time::{Duration, timeout},
+        };
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream = format!("http://{}", origin.local_addr()?).parse()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(run(Engine::new(Default::default())?, listener, upstream));
+        timeout(Duration::from_secs(5), async {
+            let mut client = TcpStream::connect(addr).await?;
+            client
+                .write_all(b"HEAD /file?k=v HTTP/1.1\r\nHost: other.test\r\n\r\n")
+                .await?;
+            let (mut socket, _) = origin.accept().await?;
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await?);
+            }
+            assert!(headers.starts_with(b"HEAD /file?k=v HTTP/1.1\r\n"));
+            assert!(!String::from_utf8_lossy(&headers).contains("other.test"));
+            drop(client);
+            assert_eq!(socket.read(&mut [0]).await?, 0);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        server.abort();
+        Ok(())
+    }
+}

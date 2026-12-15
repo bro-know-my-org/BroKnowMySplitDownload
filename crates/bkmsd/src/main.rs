@@ -1,1 +1,261 @@
-fn main() {}
+mod download;
+mod proxy;
+
+use std::{net::SocketAddr, path::PathBuf, str::FromStr};
+
+use anyhow::{Context, Result, bail};
+use bkmsd_core::{Config, Engine};
+use clap::{Parser, Subcommand};
+use serde::Deserialize;
+
+#[derive(Parser)]
+#[command(version, about = "Download or proxy HTTP files")]
+struct Cli {
+    /// Read settings from a TOML file. Command-line values take precedence.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Disable parallel acceleration.
+    #[arg(long, global = true)]
+    no_accelerate: bool,
+    /// Segment size in bytes or with a unit, e.g. 2MiB.
+    #[arg(long, global = true)]
+    segment_size: Option<Size>,
+    /// Minimum object size for acceleration.
+    #[arg(long, global = true)]
+    threshold: Option<Size>,
+    /// Maximum size of the download window.
+    #[arg(long, global = true)]
+    window_size: Option<Size>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Save a file without overwriting an existing destination.
+    Download {
+        url: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(short, long)]
+        concurrency: Option<usize>,
+    },
+    /// Download the entire file once per concurrency value and compare hashes.
+    Bench {
+        url: String,
+        #[arg(
+            short,
+            long,
+            required = true,
+            value_delimiter = ',',
+            value_name = "N,N,..."
+        )]
+        concurrency: Vec<usize>,
+    },
+    /// Run a reverse proxy for a fixed upstream origin.
+    Serve {
+        /// Defaults to 127.0.0.1:8080.
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        #[arg(long)]
+        upstream: Option<http::Uri>,
+        #[arg(short, long)]
+        concurrency: Option<usize>,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    download: DownloadSettings,
+    proxy: ProxySettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DownloadSettings {
+    accelerate: Option<bool>,
+    concurrency: Option<usize>,
+    segment_size: Option<Size>,
+    threshold: Option<Size>,
+    window_size: Option<Size>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProxySettings {
+    listen: Option<SocketAddr>,
+    upstream: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(try_from = "SizeInput")]
+struct Size(u64);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SizeInput {
+    Bytes(u64),
+    Text(String),
+}
+
+impl TryFrom<SizeInput> for Size {
+    type Error = anyhow::Error;
+
+    fn try_from(input: SizeInput) -> Result<Self> {
+        match input {
+            SizeInput::Bytes(n) => Ok(Self(n)),
+            SizeInput::Text(s) => s.parse(),
+        }
+    }
+}
+
+impl FromStr for Size {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        let s = input.trim();
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        let (number, unit) = s.split_at(digits);
+        let n: u64 = number.parse().context("expected integer byte count")?;
+        let multiplier = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "b" => 1,
+            "kib" => 1 << 10,
+            "mib" => 1 << 20,
+            "gib" => 1 << 30,
+            "kb" => 1_000,
+            "mb" => 1_000_000,
+            "gb" => 1_000_000_000,
+            _ => bail!("expected B, KiB, MiB, GiB, KB, MB or GB"),
+        };
+        Ok(Self(n.checked_mul(multiplier).context("size overflow")?))
+    }
+}
+
+impl Cli {
+    fn engine_config(&self, settings: DownloadSettings) -> Result<Config> {
+        let mut config = Config::default();
+        let concurrency = match &self.command {
+            Command::Download { concurrency, .. } | Command::Serve { concurrency, .. } => {
+                *concurrency
+            }
+            Command::Bench { .. } => None,
+        };
+        config.concurrency = concurrency
+            .or(settings.concurrency)
+            .unwrap_or(config.concurrency);
+        config.accelerate = !self.no_accelerate && settings.accelerate.unwrap_or(config.accelerate);
+        if let Some(Size(n)) = self.threshold.or(settings.threshold) {
+            config.threshold = n;
+        }
+        if let Some(Size(n)) = self.segment_size.or(settings.segment_size) {
+            config.segment_size = n.try_into().context("segment size too large")?;
+        }
+        if let Some(Size(n)) = self.window_size.or(settings.window_size) {
+            config.window_size = n.try_into().context("window size too large")?;
+        }
+        Ok(config)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let settings: Settings = match &cli.config {
+        Some(path) => {
+            let input = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            toml::from_str(&input).with_context(|| format!("invalid config {}", path.display()))?
+        }
+        None => Settings::default(),
+    };
+    let config = cli.engine_config(settings.download)?;
+    tokio::select! {
+        result = execute(cli.command, config, settings.proxy) => result,
+        signal = tokio::signal::ctrl_c() => { signal?; bail!("interrupted") }
+    }
+}
+
+async fn execute(command: Command, config: Config, proxy: ProxySettings) -> Result<()> {
+    match command {
+        Command::Download {
+            url,
+            output,
+            sha256,
+            ..
+        } => download::download(Engine::new(config)?, url, output, sha256).await,
+        Command::Bench { url, concurrency } => {
+            eprintln!(
+                "Warning: {} full downloads, plus probe and retry traffic.",
+                concurrency.len()
+            );
+            download::bench(config, url, concurrency).await
+        }
+        Command::Serve {
+            listen, upstream, ..
+        } => {
+            let listen = listen
+                .or(proxy.listen)
+                .unwrap_or(([127, 0, 0, 1], 8080).into());
+            let upstream = match upstream {
+                Some(uri) => uri,
+                None => proxy
+                    .upstream
+                    .context("set --upstream or proxy.upstream")?
+                    .parse()
+                    .context("invalid proxy.upstream")?,
+            };
+            proxy::serve(Engine::new(config)?, listen, upstream).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_overrides_example_settings() {
+        let settings: Settings =
+            toml::from_str(include_str!("../../../bkmsd.example.toml")).unwrap();
+        let cli = Cli::try_parse_from([
+            "bkmsd",
+            "--no-accelerate",
+            "serve",
+            "-c",
+            "2",
+            "--threshold",
+            "3MB",
+        ])
+        .unwrap();
+        let config = cli.engine_config(settings.download).unwrap();
+        assert!(!config.accelerate);
+        assert_eq!(config.concurrency, 2);
+        assert_eq!(config.threshold, 3_000_000);
+        assert_eq!(config.segment_size, 2 << 20);
+        assert_eq!(config.window_size, 16 << 20);
+        assert!(settings.proxy.listen.unwrap().ip().is_loopback());
+    }
+
+    #[test]
+    fn bench_requires_explicit_runs() {
+        let args = ["bkmsd", "bench", "https://example.org"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--concurrency", "1,2,4"])).unwrap();
+        assert!(
+            matches!(cli.command, Command::Bench { concurrency, .. } if concurrency == [1,2,4])
+        );
+    }
+
+    #[test]
+    fn sizes_and_unknown_keys_are_checked() {
+        let settings: Settings = toml::from_str("[download]\nthreshold = 123").unwrap();
+        assert_eq!(settings.download.threshold.unwrap().0, 123);
+        for bad in ["-1", "1.5MiB", "2Mx", "18446744073709551615GiB"] {
+            assert!(bad.parse::<Size>().is_err());
+        }
+        assert!(toml::from_str::<Settings>("[download]\nthreshol = 1").is_err());
+    }
+}
