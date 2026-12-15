@@ -1,9 +1,10 @@
 mod support;
 
-use bkmsd_core::{Config, Engine};
+use bkmsd_core::{Config, Engine, Stats};
 use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use support::{Origin, Rate, content};
 
@@ -29,13 +30,17 @@ async fn controlled_throughput() {
         ),
     ] {
         let expected = Sha256::digest(content(len));
-        let cases =
-            std::iter::once((0, false)).chain(widths.iter().flat_map(|&n| [(n, false), (n, true)]));
-        for (workers, progressive) in cases {
+        let cases = std::iter::once((0, false, false)).chain(widths.iter().flat_map(|&n| {
+            [(n, false, false), (n, true, false)]
+                .into_iter()
+                .chain(matches!(n, 4 | 8).then_some((n, false, true)))
+        }));
+        for (workers, progressive, adaptive) in cases {
             let origin = Origin::limited(len, rate).await;
             let engine = Engine::new(Config {
                 accelerate: workers != 0,
                 progressive,
+                adaptive,
                 concurrency: workers.max(1),
                 threshold: 1,
                 segment_size,
@@ -44,9 +49,10 @@ async fn controlled_throughput() {
             .unwrap();
             let uri = origin.url.parse().unwrap();
             let start = Instant::now();
-            let (bytes, ttfb) = tokio::time::timeout(Duration::from_secs(30), async {
+            let (bytes, ttfb, stats) = tokio::time::timeout(Duration::from_secs(30), async {
                 let response = engine.get(uri, HeaderMap::new()).await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK);
+                let stats = response.extensions().get::<Stats>().unwrap().clone();
                 let mut body = response.into_body();
                 let mut bytes = Vec::with_capacity(len);
                 let mut first = None;
@@ -58,7 +64,7 @@ async fn controlled_throughput() {
                         bytes.extend_from_slice(&data);
                     }
                 }
-                (bytes, first.expect("empty response"))
+                (bytes, first.expect("empty response"), stats)
             })
             .await
             .expect("transfer stalled");
@@ -69,6 +75,23 @@ async fn controlled_throughput() {
 
             let records = origin.records();
             let wire = records.iter().map(|r| r.sent).sum::<usize>();
+            assert_eq!(stats.upstream_bytes.load(Relaxed), wire as u64);
+            let peak_width = stats.peak_width.load(Relaxed);
+            let current_width = stats.current_width.load(Relaxed);
+            let width_changes = stats.width_changes.load(Relaxed);
+            if workers == 0 {
+                assert_eq!((peak_width, current_width, width_changes), (0, 0, 0));
+            } else {
+                let limit = workers.min(16 * MIB / segment_size) as u64;
+                assert!((1..=limit).contains(&peak_width));
+                assert!((1..=peak_width).contains(&current_width));
+                if !progressive && !adaptive {
+                    assert_eq!(
+                        (peak_width, current_width, width_changes),
+                        (limit, limit, 0)
+                    );
+                }
+            }
             let peak = origin.peak_connections();
             assert!((1..=workers.clamp(1, 8)).contains(&peak));
             let mode = if workers == 0 {
@@ -111,11 +134,12 @@ async fn controlled_throughput() {
                     format!("progressive-{workers}")
                 } else {
                     assert!(spans.iter().all(|&(_, size)| size == segment_size));
-                    format!("fixed-{workers}")
+                    let policy = if adaptive { "adaptive" } else { "fixed" };
+                    format!("{policy}-{workers}")
                 }
             };
             println!(
-                "{rate:?} {mode} peak={peak} ttfb={ttfb:?} wall={seconds:.4}s {:.2} MiB/s delivered={} wire={wire} sha256={digest:x}",
+                "{rate:?} {mode} peak={peak} peak_width={peak_width} current_width={current_width} width_changes={width_changes} ttfb={ttfb:?} wall={seconds:.4}s {:.2} MiB/s delivered={} wire={wire} sha256={digest:x}",
                 len as f64 / MIB as f64 / seconds,
                 bytes.len()
             );

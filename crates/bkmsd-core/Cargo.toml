@@ -18,4 +18,5 @@ async-stream = "0.3"
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 sha2.workspace = true

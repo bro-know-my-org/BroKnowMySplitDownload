@@ -17,6 +17,10 @@ use tokio::{
 pub enum Fault {
     None,
     ShortOnce(usize),
+    ShortAlways(usize),
+    Cuts([usize; 2]),
+    StallOnce(usize),
+    Unavailable { status: u16, persistent: bool },
     IgnoreRange,
     WeakTag,
     BadRange,
@@ -191,6 +195,14 @@ async fn respond(
     } else {
         fault
     };
+    if let Fault::Unavailable { status, persistent } = fault
+        && (first_data || persistent)
+    {
+        let reply = format!(
+            "HTTP/1.1 {status} Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return socket.write_all(reply.as_bytes()).await;
+    }
     let (status, span, bounds) = match range {
         Some(value) if !matches!(fault, Fault::IgnoreRange) => {
             let Some(span) = slice(&value, len) else {
@@ -225,8 +237,12 @@ async fn respond(
         "HTTP/1.1 {status}\r\nConnection: close\r\nETag: {prefix}\"v{version}\"\r\n{bounds}{framing}\r\n\r\n"
     );
     socket.write_all(head.as_bytes()).await?;
+    let short = |n: usize| n.min(span.len().saturating_sub(1));
     let count = match fault {
-        Fault::ShortOnce(n) if first_data => n.min(span.len().saturating_sub(1)),
+        Fault::ShortOnce(n) | Fault::StallOnce(n) if first_data => short(n),
+        Fault::ShortAlways(n) => short(n),
+        // One probe precedes the two interrupted attempts.
+        Fault::Cuts(cuts) if (1..=2).contains(&index) => short(cuts[index - 1]),
         _ => span.len(),
     };
     let mut payload = (span.start..span.start + count).map(byte);
@@ -267,6 +283,9 @@ async fn respond(
         if matches!(fault, Fault::DelayedEnd(_)) {
             socket.write_all(b"\r\n").await?;
         }
+    }
+    if first_data && matches!(fault, Fault::StallOnce(_)) {
+        std::future::pending::<()>().await;
     }
     if let Fault::DelayedEnd(delay) = fault {
         sleep(delay).await;

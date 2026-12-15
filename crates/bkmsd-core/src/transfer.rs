@@ -3,6 +3,7 @@ use anyhow::bail;
 use futures_util::StreamExt;
 use hyper::body::Frame;
 use std::{collections::VecDeque, ops::Range};
+use tokio::time::{Instant, sleep_until};
 use tokio::{sync::OwnedSemaphorePermit, time::sleep};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -38,6 +39,7 @@ struct Plan {
     headers: HeaderMap,
     snapshot: (u64, HeaderValue),
     host: Arc<Semaphore>,
+    resume_at: std::sync::Mutex<Instant>,
     stats: Stats,
 }
 
@@ -59,17 +61,28 @@ impl Plan {
         let mut data = Vec::with_capacity(len);
         for attempt in 0..3 {
             if attempt > 0 {
-                self.stats
-                    .retries
-                    .try_update(Relaxed, Relaxed, |n| (n < 16).then_some(n + 1))
-                    .map_err(|_| anyhow::anyhow!("task retry budget exhausted"))?;
                 sleep(Duration::from_millis(250 << (attempt - 1))).await;
             }
             let start = span.start + data.len() as u64;
             let mut headers = self.headers.clone();
             headers.insert(RANGE, format!("bytes={start}-{}", span.end - 1).parse()?);
-            let _host = self.host.acquire().await?;
-            let _global = self.engine.global.acquire().await?;
+            // Recheck after permit acquisition in case another segment saw 429.
+            let (_host, _global) = loop {
+                let host = self.host.acquire().await?;
+                let global = self.engine.global.acquire().await?;
+                let until = *self.resume_at.lock().unwrap();
+                if until <= Instant::now() {
+                    break (host, global);
+                }
+                drop((host, global));
+                sleep_until(until).await;
+            };
+            if attempt > 0 {
+                self.stats
+                    .retries
+                    .try_update(Relaxed, Relaxed, |n| (n < 16).then_some(n + 1))
+                    .map_err(|_| anyhow::anyhow!("task retry budget exhausted"))?;
+            }
             let response = match self.engine.request(&self.uri, headers, &self.stats).await {
                 Ok(response) => response,
                 Err(err)
@@ -90,6 +103,18 @@ impl Plan {
                 }
                 Err(err) => return Err(err),
             };
+            if matches!(response.status().as_u16(), 429 | 503) {
+                self.stats.rate_limits.fetch_add(1, Relaxed);
+                let delay = match response.headers().get(RETRY_AFTER) {
+                    None => 1,
+                    Some(value) => value.to_str()?.parse::<u64>()?,
+                };
+                ensure!(delay <= 5, "Retry-After exceeds retry policy");
+                ensure!(attempt < 2, "upstream unavailable: {}", response.status());
+                let mut until = self.resume_at.lock().unwrap();
+                *until = (*until).max(Instant::now() + Duration::from_secs(delay));
+                continue;
+            }
             ensure!(
                 response.status() == 206,
                 "expected partial content, got {}",
@@ -117,11 +142,19 @@ impl Plan {
         async_stream::try_stream! {
             let cfg = &self.engine.config;
             let limit = cfg.concurrency.min(cfg.window_size / cfg.segment_size);
-            let mut width = if cfg.progressive { limit.min(2) } else { limit };
+            let mut control = cfg.adaptive.then(adaptive::Controller::new);
+            let mut width = if cfg.progressive || cfg.adaptive { limit.min(2) } else { limit };
             let start = span.start;
             let mut delivered = 0u64;
             let mut queue = VecDeque::new();
             while !span.is_empty() || !queue.is_empty() {
+                if !span.is_empty() {
+                    let previous = self.stats.current_width.swap(width as u64, Relaxed);
+                    self.stats.peak_width.fetch_max(width as u64, Relaxed);
+                    if previous != 0 && previous != width as u64 {
+                        self.stats.width_changes.fetch_add(1, Relaxed);
+                    }
+                }
                 while !span.is_empty() && queue.len() < width {
                     let size = if cfg.progressive && span.start == start {
                         cfg.segment_size.min(256 * 1024)
@@ -145,11 +178,14 @@ impl Plan {
                 }
                 if let Some(head) = queue.pop_front() {
                     let segment = head.await??;
-                    delivered += segment.bytes.len() as u64;
+                    let len = segment.bytes.len() as u64;
+                    delivered += len;
                     yield segment;
                     // This resumes only on the next poll, never on worker completion.
                     // A tiny first frame alone should not open the whole window.
-                    if width < limit && delivered >= cfg.segment_size as u64 {
+                    if let Some(c) = &mut control {
+                        width = c.observe(width, limit.min(8), len, self.stats.retries.load(Relaxed));
+                    } else if width < limit && delivered >= cfg.segment_size as u64 {
                         width = limit.min(if width == 2 { 3 } else { width * 2 });
                     }
                 }
@@ -175,6 +211,7 @@ impl Engine {
         let plan = Arc::new(Plan {
             engine: self.clone(),
             host: self.host_limit(&uri),
+            resume_at: std::sync::Mutex::new(Instant::now()),
             uri,
             headers,
             snapshot,

@@ -1,4 +1,5 @@
 //! Ordered, bounded HTTP range transfers. Drop the response body to cancel.
+mod adaptive;
 mod range;
 mod transfer;
 
@@ -31,6 +32,8 @@ pub struct Config {
     pub accelerate: bool,
     /// Start with a short first span and grow the queue on downstream demand.
     pub progressive: bool,
+    /// Experimentally tune the dispatch width within the configured concurrency.
+    pub adaptive: bool,
     pub concurrency: usize,
     pub threshold: u64,
     pub segment_size: usize,
@@ -41,6 +44,7 @@ impl Default for Config {
         Self {
             accelerate: true,
             progressive: false,
+            adaptive: false,
             concurrency: 4,
             threshold: 16 << 20,
             segment_size: 2 * MIB,
@@ -54,6 +58,11 @@ pub struct Stats {
     pub upstream_bytes: Arc<AtomicU64>,
     pub probe_bytes: Arc<AtomicU64>,
     pub requests: Arc<AtomicU64>,
+    /// Dispatch targets, not counts of active sockets.
+    pub peak_width: Arc<AtomicU64>,
+    pub current_width: Arc<AtomicU64>,
+    pub width_changes: Arc<AtomicU64>,
+    pub rate_limits: Arc<AtomicU64>,
     pub retries: Arc<AtomicU64>,
     /// Distinct HTTP/1.1 socket pairs observed on response headers (capped).
     pub connections: Arc<AtomicU64>,
@@ -196,13 +205,21 @@ impl Engine {
             .await?;
         Ok(plain(response, stats))
     }
-    pub async fn get(&self, uri: Uri, mut headers: HeaderMap) -> Result<Response<Body>> {
+    pub async fn get(&self, uri: Uri, headers: HeaderMap) -> Result<Response<Body>> {
+        self.get_tracked(uri, headers, Stats::default()).await
+    }
+
+    /// Pass a clone of fresh counters to observe progress before response headers
+    /// or after failure. The response extensions carry the final decision.
+    pub async fn get_tracked(
+        &self,
+        uri: Uri,
+        mut headers: HeaderMap,
+        mut stats: Stats,
+    ) -> Result<Response<Body>> {
         strip(&mut headers);
         headers.remove(HOST);
-        let mut stats = Stats {
-            decision: "passthrough",
-            ..Default::default()
-        };
+        stats.decision = "passthrough";
         if self.config.accelerate && range::eligible(&headers) {
             let mut probe = headers.clone();
             probe.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
