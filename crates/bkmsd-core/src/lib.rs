@@ -8,6 +8,7 @@ use http::{HeaderMap, Method, Request, Response, Uri, header::*};
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::{Body as _, Incoming};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::HttpInfo;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -51,7 +52,29 @@ pub struct Stats {
     pub probe_bytes: Arc<AtomicU64>,
     pub requests: Arc<AtomicU64>,
     pub retries: Arc<AtomicU64>,
+    /// Distinct HTTP/1.1 socket pairs observed on response headers (capped).
+    pub connections: Arc<AtomicU64>,
+    pub connections_capped: Arc<std::sync::atomic::AtomicBool>,
+    #[serde(skip)]
+    sockets: Arc<std::sync::Mutex<std::collections::HashSet<SocketPair>>>,
     pub decision: &'static str,
+}
+
+type SocketPair = (std::net::SocketAddr, std::net::SocketAddr);
+
+impl Stats {
+    fn observe_connection(&self, info: &HttpInfo) {
+        // Bound metadata independently of object size even on Connection: close.
+        let mut sockets = self.sockets.lock().unwrap();
+        let pair = (info.local_addr(), info.remote_addr());
+        if sockets.len() < 1024 {
+            if sockets.insert(pair) {
+                self.connections.fetch_add(1, Relaxed);
+            }
+        } else if !sockets.contains(&pair) {
+            self.connections_capped.store(true, Relaxed);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -135,6 +158,9 @@ impl Engine {
     async fn send(&self, request: Request<Body>, stats: &Stats) -> Result<Response<Incoming>> {
         stats.requests.fetch_add(1, Relaxed);
         let mut response = timeout(Duration::from_secs(30), self.client.request(request)).await??;
+        if let Some(info) = response.extensions().get::<HttpInfo>() {
+            stats.observe_connection(info);
+        }
         strip(response.headers_mut());
         Ok(response)
     }
