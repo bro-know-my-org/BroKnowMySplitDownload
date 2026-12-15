@@ -255,3 +255,63 @@ async fn measure_cancel_cost(workers: usize, part: &str, mode: &str) -> usize {
     proxy.kill().await.unwrap();
     extra
 }
+
+#[tokio::test]
+async fn timeout_reports_partial_first_segment_and_removes_temporary_file() {
+    let origin = Origin::start(256 * 1024, Fault::StallOnce(8192)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = timeout(
+        Duration::from_secs(10),
+        cli()
+            .current_dir(dir.path())
+            .args([
+                "download",
+                &format!("{}?token=redacted-test", origin.url),
+                "-c",
+                "1",
+                "--adaptive",
+                "--timeout-secs",
+                "2",
+                "--progress-secs",
+                "1",
+            ])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(!log.contains("redacted-test"));
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|s| s.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2, "{log}");
+    assert_eq!(events[0]["event"], "progress");
+    assert_eq!(events[1]["event"], "timeout");
+    assert_eq!(events[1]["bytes"], 0);
+    assert_eq!(events[1]["adaptive"], true);
+    assert_eq!(events[1]["upstream_bytes"], 8193);
+}
+
+#[tokio::test]
+async fn failed_bench_reports_before_headers() {
+    let origin = Origin::start(256 * 1024, Fault::BadRange).await;
+    let output = cli()
+        .args(["bench", &origin.url, "-c", "1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let log = String::from_utf8(output.stderr).unwrap();
+    let row: serde_json::Value =
+        serde_json::from_str(log.lines().find(|s| s.starts_with('{')).unwrap()).unwrap();
+    assert_eq!(row["event"], "failed");
+    assert_eq!(row["stats"]["requests"], 2);
+    assert_eq!(row["bytes"], 0);
+}

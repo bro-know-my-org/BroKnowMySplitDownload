@@ -1,6 +1,10 @@
 use std::{
     path::{Path, PathBuf},
-    time::Instant,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -41,11 +45,67 @@ fn redirect(base: &Url, headers: &HeaderMap, count: usize) -> Result<Url> {
     Ok(next)
 }
 
-async fn fetch(engine: &Engine, mut url: Url) -> Result<Response<Body>> {
+#[derive(Clone, Copy)]
+pub struct Reporting {
+    pub progress_secs: u64,
+    pub timeout_secs: u64,
+}
+
+struct Monitor<'a> {
+    config: &'a Config,
+    start: Instant,
+    bytes: AtomicU64,
+    stats: Mutex<Stats>,
+    active: bool,
+}
+
+impl Monitor<'_> {
+    fn emit(&self, event: &str) {
+        let mut stats = self.stats.lock().unwrap().clone();
+        if stats.decision.is_empty() {
+            stats.decision = if stats.current_width.load(Relaxed) > 0 {
+                "parallel"
+            } else {
+                "pending"
+            };
+        }
+        let report = json!({
+            "event": event,
+            "elapsed_ms": self.start.elapsed().as_secs_f64() * 1000.0,
+            "bytes": self.bytes.load(Relaxed),
+            "upstream_bytes": stats.upstream_bytes.load(Relaxed),
+            "retries": stats.retries.load(Relaxed),
+            "concurrency": self.config.concurrency,
+            "progressive": self.config.progressive && stats.decision == "parallel",
+            "adaptive": self.config.adaptive && stats.decision == "parallel",
+            "stats": stats,
+        });
+        // Cancellation can run during unwinding or with a closed stderr.
+        let _ =
+            std::io::Write::write_fmt(&mut std::io::stderr().lock(), format_args!("{report}\n"));
+    }
+}
+
+impl Drop for Monitor<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.emit("cancelled");
+        }
+    }
+}
+
+async fn fetch(engine: &Engine, mut url: Url, monitor: &Monitor<'_>) -> Result<Response<Body>> {
     for count in 0..=MAX_REDIRECTS {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT_ENCODING, "identity".parse()?);
-        let response = engine.get(url.as_str().parse()?, headers).await?;
+        let stats = Stats::default();
+        *monitor.stats.lock().unwrap() = stats.clone();
+        let response = engine
+            .get_tracked(url.as_str().parse()?, headers, stats)
+            .await?;
+        if let Some(stats) = response.extensions().get::<Stats>() {
+            *monitor.stats.lock().unwrap() = stats.clone();
+        }
         match response.status().as_u16() {
             301 | 302 | 303 | 307 | 308 => url = redirect(&url, response.headers(), count)?,
             _ => {
@@ -69,10 +129,52 @@ struct Transfer {
 async fn transfer(
     engine: &Engine,
     url: Url,
+    writer: impl AsyncWrite + Unpin,
+    reporting: Reporting,
+    finish: impl FnOnce(&str) -> Result<()>,
+) -> Result<Value> {
+    let mut monitor = Monitor {
+        config: engine.config(),
+        start: Instant::now(),
+        bytes: AtomicU64::default(),
+        stats: Mutex::default(),
+        active: true,
+    };
+    let result = {
+        let task = stream(engine, url, writer, &monitor);
+        let deadline = tokio::time::sleep(Duration::from_secs(reporting.timeout_secs));
+        tokio::pin!(task, deadline);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut deadline, if reporting.timeout_secs != 0 => break None,
+                result = &mut task => break Some(result),
+                _ = tokio::time::sleep(Duration::from_secs(reporting.progress_secs)),
+                    if reporting.progress_secs != 0 => monitor.emit("progress"),
+            }
+        }
+    };
+    monitor.active = false;
+    let Some(result) = result else {
+        monitor.emit("timeout");
+        anyhow::bail!("transfer timed out");
+    };
+    result
+        .and_then(|transfer| {
+            finish(&transfer.digest)?;
+            Ok(transfer.report)
+        })
+        .inspect_err(|_| monitor.emit("failed"))
+}
+
+async fn stream(
+    engine: &Engine,
+    url: Url,
     mut writer: impl AsyncWrite + Unpin,
+    monitor: &Monitor<'_>,
 ) -> Result<Transfer> {
-    let start = Instant::now();
-    let response = fetch(engine, url).await?;
+    let start = monitor.start;
+    let response = fetch(engine, url, monitor).await?;
     let stats = response.extensions().get::<Stats>().cloned();
     let length = response
         .headers()
@@ -97,6 +199,7 @@ async fn transfer(
             "body exceeds Content-Length"
         );
         writer.write_all(&data).await?;
+        monitor.bytes.store(bytes, Relaxed);
         hasher.update(&data);
     }
     ensure!(length.is_none_or(|len| bytes == len), "incomplete body");
@@ -104,6 +207,7 @@ async fn transfer(
     let elapsed = start.elapsed().as_secs_f64();
     let digest = format!("{:x}", hasher.finalize());
     let report = json!({
+        "adaptive": engine.config().adaptive && stats.as_ref().is_some_and(|s| s.decision == "parallel"),
         "progressive": engine.config().progressive && stats.as_ref().is_some_and(|s| s.decision == "parallel"),
         "amplification": stats.as_ref().filter(|_| bytes > 0).map(|s| s.upstream_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / bytes as f64),
         "bytes": bytes,
@@ -139,6 +243,7 @@ pub async fn download(
     url: String,
     output: Option<PathBuf>,
     sha256: Option<String>,
+    reporting: Reporting,
 ) -> Result<()> {
     let url = validate_url(Url::parse(&url)?)?;
     if let Some(hash) = &sha256 {
@@ -155,13 +260,20 @@ pub async fn download(
         .unwrap_or(Path::new("."));
     let (file, temp) = NamedTempFile::new_in(dir)?.into_parts();
     let writer = BufWriter::new(tokio::fs::File::from_std(file));
-    let result = transfer(&engine, url, writer).await?;
-    publish(temp, &output, sha256.as_deref(), &result.digest)?;
-    println!("{}", result.report);
+    let report = transfer(&engine, url, writer, reporting, |digest| {
+        publish(temp, &output, sha256.as_deref(), digest)
+    })
+    .await?;
+    println!("{report}");
     Ok(())
 }
 
-pub async fn bench(config: Config, url: String, concurrency: Vec<usize>) -> Result<()> {
+pub async fn bench(
+    config: Config,
+    url: String,
+    concurrency: Vec<usize>,
+    reporting: Reporting,
+) -> Result<()> {
     let url = validate_url(Url::parse(&url)?)?;
     ensure!(
         !concurrency.is_empty() && !concurrency.contains(&0),
@@ -172,13 +284,22 @@ pub async fn bench(config: Config, url: String, concurrency: Vec<usize>) -> Resu
         let mut run = config.clone();
         run.concurrency = count;
         let engine = Engine::new(run)?;
-        let mut result = transfer(&engine, url.clone(), tokio::io::sink()).await?;
-        ensure!(
-            baseline.get_or_insert(result.digest.clone()) == &result.digest,
-            "benchmark content changed"
-        );
-        result.report["concurrency"] = json!(count);
-        println!("{}", result.report);
+        let mut report = transfer(
+            &engine,
+            url.clone(),
+            tokio::io::sink(),
+            reporting,
+            |digest| {
+                ensure!(
+                    baseline.get_or_insert_with(|| digest.to_owned()) == digest,
+                    "benchmark content changed"
+                );
+                Ok(())
+            },
+        )
+        .await?;
+        report["concurrency"] = json!(count);
+        println!("{report}");
     }
     Ok(())
 }

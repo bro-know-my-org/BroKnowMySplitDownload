@@ -3,6 +3,7 @@
 [download]
 accelerate = true
 # progressive = true
+# adaptive = true
 concurrency = 4
 segment_size = "2 MiB"
 threshold = "16 MiB"

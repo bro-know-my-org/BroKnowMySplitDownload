@@ -17,6 +17,17 @@ struct Cli {
     /// Disable parallel acceleration.
     #[arg(long, global = true)]
     no_accelerate: bool,
+    /// Tune parallelism up to the configured concurrency (experimental).
+    #[arg(long, global = true, conflicts_with = "no_adaptive")]
+    adaptive: bool,
+    #[arg(long, global = true)]
+    no_adaptive: bool,
+    /// Report JSON progress to stderr every N seconds (download/bench, 0 disables).
+    #[arg(long, global = true, default_value_t = 0)]
+    progress_secs: u64,
+    /// Stop each download or bench run after N seconds (0 disables).
+    #[arg(long, global = true, default_value_t = 0)]
+    timeout_secs: u64,
     /// Enable progressive parallel downloads.
     #[arg(long, global = true, conflicts_with = "no_progressive")]
     progressive: bool,
@@ -84,6 +95,7 @@ struct Settings {
 struct DownloadSettings {
     accelerate: Option<bool>,
     progressive: Option<bool>,
+    adaptive: Option<bool>,
     concurrency: Option<usize>,
     segment_size: Option<Size>,
     threshold: Option<Size>,
@@ -147,7 +159,13 @@ impl Cli {
         if self.progressive && self.no_progressive {
             bail!("--progressive conflicts with --no-progressive");
         }
-        let mut config = Config::default();
+        if self.adaptive && self.no_adaptive {
+            bail!("--adaptive conflicts with --no-adaptive");
+        }
+        let mut config = Config {
+            adaptive: self.adaptive || (!self.no_adaptive && settings.adaptive.unwrap_or(false)),
+            ..Default::default()
+        };
         let concurrency = match &self.command {
             Command::Download { concurrency, .. } | Command::Serve { concurrency, .. } => {
                 *concurrency
@@ -185,26 +203,49 @@ async fn main() -> Result<()> {
         None => Settings::default(),
     };
     let config = cli.engine_config(settings.download)?;
+    let reporting = download::Reporting {
+        progress_secs: cli.progress_secs,
+        timeout_secs: cli.timeout_secs,
+    };
+    if matches!(cli.command, Command::Serve { .. })
+        && (cli.progress_secs != 0 || cli.timeout_secs != 0)
+    {
+        bail!("--progress-secs and --timeout-secs apply to download and bench only");
+    }
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let termination = async {
+        #[cfg(unix)]
+        terminate.recv().await;
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
     tokio::select! {
-        result = execute(cli.command, config, settings.proxy) => result,
+        _ = termination => bail!("terminated"),
+        result = execute(cli.command, config, settings.proxy, reporting) => result,
         signal = tokio::signal::ctrl_c() => { signal?; bail!("interrupted") }
     }
 }
 
-async fn execute(command: Command, config: Config, proxy: ProxySettings) -> Result<()> {
+async fn execute(
+    command: Command,
+    config: Config,
+    proxy: ProxySettings,
+    reporting: download::Reporting,
+) -> Result<()> {
     match command {
         Command::Download {
             url,
             output,
             sha256,
             ..
-        } => download::download(Engine::new(config)?, url, output, sha256).await,
+        } => download::download(Engine::new(config)?, url, output, sha256, reporting).await,
         Command::Bench { url, concurrency } => {
             eprintln!(
                 "Warning: {} full downloads, plus probe and retry traffic.",
                 concurrency.len()
             );
-            download::bench(config, url, concurrency).await
+            download::bench(config, url, concurrency, reporting).await
         }
         Command::Serve {
             listen, upstream, ..
