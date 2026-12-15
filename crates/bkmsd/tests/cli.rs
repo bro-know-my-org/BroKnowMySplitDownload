@@ -98,3 +98,51 @@ async fn bench_reports_actual_payload_for_each_run() {
         5 * (len + 1)
     );
 }
+
+/// Keep this separate from fast CI. The fixture generates data incrementally.
+#[tokio::test]
+#[ignore = "streams 256 MiB over loopback; run with --release --ignored"]
+async fn large_stream_exceeds_engine_budget() {
+    let len = 256 * 1024 * 1024;
+    let origin = Origin::start(len, Fault::None).await;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bkmsd"));
+    let mut child = cmd
+        .kill_on_drop(true)
+        .args(["bench", &origin.url, "-c", "4"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let mut peak_kib = 0_u64;
+    let status = timeout(Duration::from_secs(120), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(status) =
+                std::fs::read_to_string(format!("/proc/{}/status", child.id().unwrap()))
+                && let Some(rss) = status.lines().find_map(|s| s.strip_prefix("VmHWM:"))
+            {
+                peak_kib = peak_kib.max(rss.split_whitespace().next().unwrap().parse().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = lines.next_line().await.unwrap().unwrap();
+    let report: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(report["bytes"], len);
+    assert_eq!(report["stats"]["upstream_bytes"], len + 1);
+    assert_eq!(origin.records().len(), 129);
+    assert_eq!(
+        origin.records().iter().map(|r| r.sent).sum::<usize>(),
+        len + 1
+    );
+    #[cfg(target_os = "linux")]
+    eprintln!("Sampled child VmHWM: {peak_kib} KiB");
+    eprintln!("{line}");
+}
