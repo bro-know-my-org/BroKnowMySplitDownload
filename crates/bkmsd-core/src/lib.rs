@@ -1,1 +1,225 @@
+//! Ordered, bounded HTTP range transfers. Drop the response body to cancel.
 mod range;
+mod transfer;
+
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use http::{HeaderMap, Method, Request, Response, Uri, header::*};
+use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::{Body as _, Incoming};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{sync::Semaphore, time::timeout};
+
+pub type Body = UnsyncBoxBody<Bytes, anyhow::Error>;
+type Http = Client<HttpsConnector<HttpConnector>, Body>;
+const MIB: usize = 1 << 20;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub accelerate: bool,
+    pub concurrency: usize,
+    pub threshold: u64,
+    pub segment_size: usize,
+    pub window_size: usize,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            accelerate: true,
+            concurrency: 4,
+            threshold: 16 << 20,
+            segment_size: 2 * MIB,
+            window_size: 16 * MIB,
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, serde::Serialize)]
+pub struct Stats {
+    pub upstream_bytes: Arc<AtomicU64>,
+    pub probe_bytes: Arc<AtomicU64>,
+    pub requests: Arc<AtomicU64>,
+    pub retries: Arc<AtomicU64>,
+    pub decision: &'static str,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    config: Config,
+    client: Http,
+    memory: Arc<Semaphore>,
+    global: Arc<Semaphore>,
+    hosts: Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Semaphore>>>>,
+}
+
+fn strip(headers: &mut HeaderMap) {
+    let names: Vec<_> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_owned())
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+fn empty() -> Body {
+    Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+impl Engine {
+    pub fn new(config: Config) -> Result<Self> {
+        ensure!(
+            config.segment_size > 0
+                && config.segment_size <= 128 * MIB
+                && config.window_size >= config.segment_size
+                && config.window_size <= 128 * MIB
+                && (1..=32).contains(&config.concurrency),
+            "invalid segment, window or concurrency limit"
+        );
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(Duration::from_secs(10)));
+        let connector = HttpsConnectorBuilder::new()
+            .with_native_roots()?
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .pool_max_idle_per_host(8)
+            .build(connector);
+        Ok(Self {
+            config,
+            client,
+            memory: Arc::new(Semaphore::new(128 * MIB)),
+            global: Arc::new(Semaphore::new(32)),
+            hosts: Default::default(),
+        })
+    }
+    fn host_limit(&self, uri: &Uri) -> Arc<Semaphore> {
+        let mut hosts = self.hosts.lock().unwrap();
+        hosts.retain(|_, v| v.strong_count() > 0);
+        let key = uri.host().unwrap_or_default().to_ascii_lowercase();
+        if let Some(limit) = hosts.get(&key).and_then(|s| s.upgrade()) {
+            return limit;
+        }
+        let limit = Arc::new(Semaphore::new(8));
+        hosts.insert(key, Arc::downgrade(&limit));
+        limit
+    }
+    async fn send(&self, request: Request<Body>, stats: &Stats) -> Result<Response<Incoming>> {
+        stats.requests.fetch_add(1, Relaxed);
+        let mut response = timeout(Duration::from_secs(30), self.client.request(request)).await??;
+        strip(response.headers_mut());
+        Ok(response)
+    }
+    async fn request(
+        &self,
+        uri: &Uri,
+        headers: HeaderMap,
+        stats: &Stats,
+    ) -> Result<Response<Incoming>> {
+        let mut req = Request::get(uri).body(empty())?;
+        *req.headers_mut() = headers;
+        self.send(req, stats).await
+    }
+    pub async fn forward(&self, mut req: Request<Incoming>) -> Result<Response<Body>> {
+        strip(req.headers_mut());
+        req.headers_mut().remove(HOST);
+        if req.method() == Method::GET && req.body().is_end_stream() {
+            return self.get(req.uri().clone(), req.headers().clone()).await;
+        }
+        let stats = Stats {
+            decision: "passthrough",
+            ..Default::default()
+        };
+        let response = self
+            .send(req.map(|b| b.map_err(Into::into).boxed_unsync()), &stats)
+            .await?;
+        Ok(plain(response, stats))
+    }
+    pub async fn get(&self, uri: Uri, mut headers: HeaderMap) -> Result<Response<Body>> {
+        strip(&mut headers);
+        headers.remove(HOST);
+        let mut stats = Stats {
+            decision: "passthrough",
+            ..Default::default()
+        };
+        if self.config.accelerate && range::eligible(&headers) {
+            let mut probe = headers.clone();
+            probe.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+            probe.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+            let response = self.request(&uri, probe, &stats).await?;
+            if response.status() == 206 {
+                let (parts, body) = response.into_parts();
+                if let Some((size, tag)) = range::validate(&parts.headers, 0..1) {
+                    let mut byte = Vec::new();
+                    ensure!(
+                        transfer::read(body, &mut byte, 1, &stats).await?,
+                        "short probe"
+                    );
+                    stats.probe_bytes.store(1, Relaxed);
+                    if let Some(span) = range::resolve(&headers, size)
+                        && span.end - span.start >= self.config.threshold
+                    {
+                        stats.decision = "parallel";
+                        return self
+                            .parallel(uri, headers, parts.headers, span, (size, tag), stats)
+                            .await;
+                    }
+                    stats.decision = "below_threshold_or_unsatisfiable";
+                } else {
+                    stats.decision = "ineligible_object";
+                }
+            } else if response.status() != 416
+                && !(response.status() == 200 && headers.contains_key(RANGE))
+            {
+                stats.decision = "probe_reused";
+                return Ok(plain(response, stats));
+            }
+        }
+        let response = self.request(&uri, headers, &stats).await?;
+        Ok(plain(response, stats))
+    }
+}
+
+fn plain(mut response: Response<Incoming>, stats: Stats) -> Response<Body> {
+    response.extensions_mut().insert(stats.clone());
+    response.map(|mut incoming| {
+        let stream = async_stream::try_stream! {
+            while let Some(frame) = timeout(Duration::from_secs(30), incoming.frame()).await? {
+                let frame = frame?;
+                if let Some(data) = frame.data_ref() {
+                    stats.upstream_bytes.fetch_add(data.len() as u64, Relaxed);
+                }
+                yield frame;
+            }
+        };
+        StreamBody::new(stream).boxed_unsync()
+    })
+}
