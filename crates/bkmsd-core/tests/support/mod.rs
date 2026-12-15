@@ -1,0 +1,198 @@
+#![allow(dead_code)] // Each integration test compiles its own subset of this fixture.
+
+use std::{
+    io,
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::{JoinHandle, JoinSet},
+    time::sleep,
+};
+
+#[derive(Clone, Copy)]
+pub enum Fault {
+    None,
+    ShortOnce(usize),
+    IgnoreRange,
+    BadRange,
+    ChangeEtag,
+    SlowHead(Duration),
+    DelayedEnd(Duration),
+}
+
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub range: Option<String>,
+    pub if_match: Option<String>,
+    pub accept_encoding: Option<String>,
+    pub sent: usize,
+}
+
+type Log = Arc<Mutex<Vec<Record>>>;
+
+pub struct Origin {
+    pub url: String,
+    log: Log,
+    server: JoinHandle<()>,
+}
+
+impl Origin {
+    pub async fn start(len: usize, fault: Fault) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/object", listener.local_addr().unwrap());
+        let log = Log::default();
+        let requests = log.clone();
+        let server = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = listener.accept() => {
+                        let (stream, _) = result.unwrap();
+                        connections.spawn(respond(stream, len, fault, requests.clone()));
+                    }
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        Self { url, log, server }
+    }
+
+    pub fn records(&self) -> Vec<Record> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+// Position-dependent bytes let tests request arbitrary slices without allocating the object.
+fn byte(offset: usize) -> u8 {
+    ((offset as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 56) as u8
+}
+
+pub fn content(len: usize) -> Vec<u8> {
+    (0..len).map(byte).collect()
+}
+
+fn slice(header: &str, len: usize) -> Option<Range<usize>> {
+    let (first, last) = header.strip_prefix("bytes=")?.split_once('-')?;
+    let start = first.parse().ok()?;
+    let end = if last.is_empty() {
+        len
+    } else {
+        last.parse::<usize>().ok()?.saturating_add(1).min(len)
+    };
+    (start < end).then_some(start..end)
+}
+
+async fn respond(socket: TcpStream, len: usize, fault: Fault, log: Log) -> io::Result<()> {
+    let mut reader = BufReader::new(socket);
+    let mut lines = (&mut reader).lines();
+    let mut fields = http::HeaderMap::new();
+    if lines.next_line().await?.is_none() {
+        return Ok(());
+    }
+    loop {
+        let Some(line) = lines.next_line().await? else {
+            return Ok(());
+        };
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            fields.insert(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.trim().parse().unwrap(),
+            );
+        }
+    }
+    let mut socket = reader.into_inner();
+    let field = |name: &str| fields.get(name)?.to_str().ok().map(String::from);
+    let range = field("range");
+    let probe = range.as_deref() == Some("bytes=0-0");
+    let (index, first_data) = {
+        let mut records = log.lock().unwrap();
+        let first = records
+            .iter()
+            .all(|r| r.range.as_deref() == Some("bytes=0-0"));
+        records.push(Record {
+            range: range.clone(),
+            if_match: field("if-match"),
+            accept_encoding: field("accept-encoding"),
+            sent: 0,
+        });
+        (records.len() - 1, first)
+    };
+
+    let fault = if probe && !matches!(fault, Fault::IgnoreRange) {
+        Fault::None
+    } else {
+        fault
+    };
+    let (status, span, bounds) = match range {
+        Some(value) if !matches!(fault, Fault::IgnoreRange) => {
+            let Some(span) = slice(&value, len) else {
+                return socket.write_all(format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).as_bytes()).await;
+            };
+            let start = span.start + usize::from(matches!(fault, Fault::BadRange));
+            let bounds = format!("Content-Range: bytes {start}-{}/{len}\r\n", span.end - 1);
+            ("206 Partial Content", span, bounds)
+        }
+        _ => ("200 OK", 0..len, String::new()),
+    };
+    if let (Fault::SlowHead(delay), 0) = (fault, span.start) {
+        sleep(delay).await;
+    }
+    let version = if matches!(fault, Fault::ChangeEtag) {
+        2
+    } else {
+        1
+    };
+    let framing = match fault {
+        Fault::DelayedEnd(_) => "Transfer-Encoding: chunked".to_owned(),
+        _ => format!("Content-Length: {}", span.len()),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"v{version}\"\r\n{bounds}{framing}\r\n\r\n"
+    );
+    socket.write_all(head.as_bytes()).await?;
+    let count = match fault {
+        Fault::ShortOnce(n) if first_data => n.min(span.len().saturating_sub(1)),
+        _ => span.len(),
+    };
+    let mut payload = (span.start..span.start + count).map(byte);
+    while payload.len() > 0 {
+        let block: Vec<_> = payload.by_ref().take(65536).collect();
+        if matches!(fault, Fault::DelayedEnd(_)) {
+            socket
+                .write_all(format!("{:x}\r\n", block.len()).as_bytes())
+                .await?;
+        }
+        let mut rest = block.as_slice();
+        while !rest.is_empty() {
+            let n = socket.write(rest).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            log.lock().unwrap()[index].sent += n;
+            rest = &rest[n..];
+        }
+        if matches!(fault, Fault::DelayedEnd(_)) {
+            socket.write_all(b"\r\n").await?;
+        }
+    }
+    if let Fault::DelayedEnd(delay) = fault {
+        sleep(delay).await;
+        socket.write_all(b"0\r\n\r\n").await?;
+    }
+    socket.shutdown().await
+}
