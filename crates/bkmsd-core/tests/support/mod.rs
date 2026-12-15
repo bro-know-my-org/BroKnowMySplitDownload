@@ -18,6 +18,7 @@ pub enum Fault {
     None,
     ShortOnce(usize),
     IgnoreRange,
+    WeakTag,
     BadRange,
     ChangeEtag,
     SlowHead(Duration),
@@ -185,7 +186,7 @@ async fn respond(
         (records.len() - 1, first)
     };
 
-    let fault = if probe && !matches!(fault, Fault::IgnoreRange) {
+    let fault = if probe && !matches!(fault, Fault::IgnoreRange | Fault::WeakTag) {
         Fault::None
     } else {
         fault
@@ -211,12 +212,17 @@ async fn respond(
     } else {
         1
     };
+    let prefix = if matches!(fault, Fault::WeakTag) {
+        "W/"
+    } else {
+        ""
+    };
     let framing = match fault {
         Fault::DelayedEnd(_) => "Transfer-Encoding: chunked".to_owned(),
         _ => format!("Content-Length: {}", span.len()),
     };
     let head = format!(
-        "HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"v{version}\"\r\n{bounds}{framing}\r\n\r\n"
+        "HTTP/1.1 {status}\r\nConnection: close\r\nETag: {prefix}\"v{version}\"\r\n{bounds}{framing}\r\n\r\n"
     );
     socket.write_all(head.as_bytes()).await?;
     let count = match fault {

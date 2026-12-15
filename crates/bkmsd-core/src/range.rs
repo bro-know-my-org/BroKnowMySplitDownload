@@ -104,7 +104,7 @@ pub(crate) fn eligible(headers: &HeaderMap) -> bool {
         && accepts_identity(headers) == Some(true)
 }
 
-pub(crate) fn validate(headers: &HeaderMap, expected: Range<u64>) -> Option<(u64, HeaderValue)> {
+pub(crate) fn payload_size(headers: &HeaderMap, expected: Range<u64>) -> Option<u64> {
     let (unit, spec) = single(headers, CONTENT_RANGE)?
         .to_str()
         .ok()?
@@ -143,12 +143,20 @@ pub(crate) fn validate(headers: &HeaderMap, expected: Range<u64>) -> Option<(u64
             return None;
         }
     }
+    Some(total)
+}
+
+pub(crate) fn validate(headers: &HeaderMap, expected: Range<u64>) -> Option<(u64, HeaderValue)> {
+    Some((payload_size(headers, expected)?, strong_etag(headers)?))
+}
+
+pub(crate) fn strong_etag(headers: &HeaderMap) -> Option<HeaderValue> {
     let tag = single(headers, ETAG)?;
     let opaque = tag.as_bytes().strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     opaque
         .iter()
         .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
-        .then(|| (total, tag.clone()))
+        .then(|| tag.clone())
 }
 
 #[cfg(test)]

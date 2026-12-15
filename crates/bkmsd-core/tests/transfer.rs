@@ -241,3 +241,28 @@ async fn framing_timeout_does_not_replay_a_full_segment() {
     assert_eq!(records[0].range.as_deref(), Some("bytes=0-0"));
     assert_eq!(records[1].sent, SEG);
 }
+
+#[tokio::test]
+async fn weak_etag_fallback_accounts_for_the_probe() {
+    use bkmsd_core::Stats;
+    use std::sync::atomic::Ordering::Relaxed;
+    let origin = Origin::start(SEG, Fault::WeakTag).await;
+    let response = engine(SEG, 2, 2)
+        .get(origin.url.parse().unwrap(), HeaderMap::new())
+        .await
+        .unwrap();
+    let stats = response.extensions().get::<Stats>().unwrap().clone();
+    assert_eq!(stats.decision, "ineligible_object");
+    assert_eq!(
+        &response.into_body().collect().await.unwrap().to_bytes()[..],
+        content(SEG)
+    );
+    let records = origin.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].range, None);
+    assert_eq!(
+        stats.upstream_bytes.load(Relaxed),
+        records.iter().map(|r| r.sent as u64).sum::<u64>()
+    );
+    assert_eq!(stats.probe_bytes.load(Relaxed), 1);
+}

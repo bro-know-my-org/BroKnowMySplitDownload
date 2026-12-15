@@ -203,24 +203,27 @@ impl Engine {
             let response = self.request(&uri, probe, &stats).await?;
             if response.status() == 206 {
                 let (parts, body) = response.into_parts();
-                if let Some((size, tag)) = range::validate(&parts.headers, 0..1) {
+                // A valid probe costs a byte even when a missing or weak
+                // validator disqualifies the object from parallel reading.
+                stats.decision = "ineligible_object";
+                if let Some(size) = range::payload_size(&parts.headers, 0..1) {
                     let mut byte = Vec::new();
                     ensure!(
                         transfer::read(body, &mut byte, 1, &stats).await?,
                         "short probe"
                     );
                     stats.probe_bytes.store(1, Relaxed);
-                    if let Some(span) = range::resolve(&headers, size)
-                        && span.end - span.start >= self.config.threshold
-                    {
-                        stats.decision = "parallel";
-                        return self
-                            .parallel(uri, headers, parts.headers, span, (size, tag), stats)
-                            .await;
+                    if let Some(tag) = range::strong_etag(&parts.headers) {
+                        stats.decision = "below_threshold_or_unsatisfiable";
+                        if let Some(span) = range::resolve(&headers, size)
+                            && span.end - span.start >= self.config.threshold
+                        {
+                            stats.decision = "parallel";
+                            return self
+                                .parallel(uri, headers, parts.headers, span, (size, tag), stats)
+                                .await;
+                        }
                     }
-                    stats.decision = "below_threshold_or_unsatisfiable";
-                } else {
-                    stats.decision = "ineligible_object";
                 }
             } else if response.status() != 416
                 && !(response.status() == 200 && headers.contains_key(RANGE))
