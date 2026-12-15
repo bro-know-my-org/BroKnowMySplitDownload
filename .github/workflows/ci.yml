@@ -18,3 +18,6 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release
+      - name: Verify isolated CONNECT and upstream TLS trust
+        if: matrix.os == 'ubuntu-24.04'
+        run: timeout 30 python3 tests/forward_tls.py
