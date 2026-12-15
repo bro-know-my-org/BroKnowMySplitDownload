@@ -1,3 +1,4 @@
+mod cache;
 mod download;
 mod proxy;
 
@@ -56,6 +57,9 @@ enum Command {
         output: Option<PathBuf>,
         #[arg(long)]
         sha256: Option<String>,
+        /// Reuse verified files by SHA-256, including across processes.
+        #[arg(long, requires = "sha256")]
+        cache_dir: Option<PathBuf>,
         #[arg(short, long)]
         concurrency: Option<usize>,
     },
@@ -238,8 +242,19 @@ async fn execute(
             url,
             output,
             sha256,
+            cache_dir,
             ..
-        } => download::download(Engine::new(config)?, url, output, sha256, reporting).await,
+        } => {
+            download::download(
+                Engine::new(config)?,
+                url,
+                output,
+                sha256,
+                cache_dir,
+                reporting,
+            )
+            .await
+        }
         Command::Bench { url, concurrency } => {
             eprintln!(
                 "Warning: {} full downloads, plus probe and retry traffic.",

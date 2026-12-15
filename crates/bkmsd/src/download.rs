@@ -243,6 +243,7 @@ pub async fn download(
     url: String,
     output: Option<PathBuf>,
     sha256: Option<String>,
+    cache_dir: Option<PathBuf>,
     reporting: Reporting,
 ) -> Result<()> {
     let url = validate_url(Url::parse(&url)?)?;
@@ -254,16 +255,44 @@ pub async fn download(
     }
     let output = output.unwrap_or_else(|| default_output(&url));
     ensure!(!output.try_exists()?, "output already exists");
+    let cache = if let Some(dir) = cache_dir {
+        let start = Instant::now();
+        let digest = sha256.as_deref().context("cache requires --sha256")?;
+        let entry = crate::cache::acquire(&dir, digest).await?;
+        if entry.restore(&output).await? {
+            let bytes = output.metadata()?.len();
+            let result = json!({
+                "cache": "hit", "bytes": bytes, "sha256": digest.to_ascii_lowercase(),
+                "elapsed_ms": start.elapsed().as_secs_f64()*1000.0,
+                "amplification": (bytes > 0).then_some(0.0),
+                "stats": {"decision":"cache_hit","upstream_bytes":0,"requests":0,"retries":0}
+            });
+            println!("{result}");
+            return Ok(());
+        }
+        Some(entry)
+    } else {
+        None
+    };
     let dir = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let (file, temp) = NamedTempFile::new_in(dir)?.into_parts();
     let writer = BufWriter::new(tokio::fs::File::from_std(file));
-    let report = transfer(&engine, url, writer, reporting, |digest| {
+    let mut report = transfer(&engine, url, writer, reporting, |digest| {
         publish(temp, &output, sha256.as_deref(), digest)
     })
     .await?;
+    if let Some(entry) = cache {
+        report["cache"] = match entry.store(&output).await {
+            Ok(()) => json!("stored"),
+            Err(_) => {
+                eprintln!("Warning: verified output saved, cache write failed");
+                json!("store_failed")
+            }
+        };
+    }
     println!("{report}");
     Ok(())
 }
