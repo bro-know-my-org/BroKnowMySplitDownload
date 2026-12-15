@@ -110,6 +110,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "url",
 ]

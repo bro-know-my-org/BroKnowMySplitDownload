@@ -95,7 +95,7 @@ fn map_request<B>(origin: &Uri, request: &mut Request<B>) -> Result<(), StatusCo
     Ok(())
 }
 
-async fn handle(
+pub(crate) async fn handle(
     engine: &Engine,
     origin: &Uri,
     mut request: Request<Incoming>,

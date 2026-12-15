@@ -1,6 +1,8 @@
 mod cache;
 mod download;
+mod forward;
 mod proxy;
+mod tls;
 
 use std::{net::SocketAddr, path::PathBuf, str::FromStr};
 
@@ -74,6 +76,22 @@ enum Command {
             value_name = "N,N,..."
         )]
         concurrency: Vec<usize>,
+    },
+    /// Loopback HTTP proxy. CONNECT tunnels are opaque unless explicitly configured.
+    Forward {
+        #[arg(long, default_value = "127.0.0.1:8899")]
+        listen: SocketAddr,
+        #[arg(short, long)]
+        concurrency: Option<usize>,
+        /// Terminate TLS only for this exact DNS name and port using your server certificate.
+        #[arg(long, value_name="HOST:PORT", requires_all=["tls_cert","tls_key"])]
+        tls_origin: Option<http::uri::Authority>,
+        /// PEM server certificate chain.
+        #[arg(long, requires = "tls_origin")]
+        tls_cert: Option<PathBuf>,
+        /// PEM server key for the configured origin.
+        #[arg(long, requires = "tls_origin")]
+        tls_key: Option<PathBuf>,
     },
     /// Run a reverse proxy for a fixed upstream origin.
     Serve {
@@ -171,9 +189,9 @@ impl Cli {
             ..Default::default()
         };
         let concurrency = match &self.command {
-            Command::Download { concurrency, .. } | Command::Serve { concurrency, .. } => {
-                *concurrency
-            }
+            Command::Download { concurrency, .. }
+            | Command::Forward { concurrency, .. }
+            | Command::Serve { concurrency, .. } => *concurrency,
             Command::Bench { .. } => None,
         };
         config.concurrency = concurrency
@@ -211,7 +229,7 @@ async fn main() -> Result<()> {
         progress_secs: cli.progress_secs,
         timeout_secs: cli.timeout_secs,
     };
-    if matches!(cli.command, Command::Serve { .. })
+    if matches!(cli.command, Command::Serve { .. } | Command::Forward { .. })
         && (cli.progress_secs != 0 || cli.timeout_secs != 0)
     {
         bail!("--progress-secs and --timeout-secs apply to download and bench only");
@@ -261,6 +279,22 @@ async fn execute(
                 concurrency.len()
             );
             download::bench(config, url, concurrency, reporting).await
+        }
+        Command::Forward {
+            listen,
+            tls_origin,
+            tls_cert,
+            tls_key,
+            ..
+        } => {
+            let endpoint = match (tls_origin, tls_cert, tls_key) {
+                (Some(origin), Some(cert), Some(key)) => {
+                    Some(tls::Endpoint::load(origin, cert, key)?)
+                }
+                (None, None, None) => None,
+                _ => bail!("TLS origin, certificate and key must be provided together"),
+            };
+            forward::serve(Engine::new(config)?, listen, endpoint).await
         }
         Command::Serve {
             listen, upstream, ..
