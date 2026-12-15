@@ -10,7 +10,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
-    time::sleep,
+    time::{Instant, sleep, sleep_until},
 };
 
 #[derive(Clone, Copy)]
@@ -34,7 +34,29 @@ pub struct Record {
 
 type Log = Arc<Mutex<Vec<Record>>>;
 
+#[derive(Clone, Copy, Debug)]
+pub enum Rate {
+    PerConnection(usize),
+    Aggregate(usize),
+}
+
+#[derive(Default)]
+struct Meter {
+    active: usize,
+    peak: usize,
+    next: Option<Instant>,
+}
+
+struct Connection(Arc<Mutex<Meter>>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().active -= 1;
+    }
+}
+
 pub struct Origin {
+    meter: Arc<Mutex<Meter>>,
     pub url: String,
     log: Log,
     server: JoinHandle<()>,
@@ -42,6 +64,20 @@ pub struct Origin {
 
 impl Origin {
     pub async fn start(len: usize, fault: Fault) -> Self {
+        Self::serve(len, fault, None).await
+    }
+
+    pub async fn limited(len: usize, rate: Rate) -> Self {
+        Self::serve(len, Fault::None, Some(rate)).await
+    }
+
+    pub fn peak_connections(&self) -> usize {
+        self.meter.lock().unwrap().peak
+    }
+
+    async fn serve(len: usize, fault: Fault, rate: Option<Rate>) -> Self {
+        let meter = Arc::<Mutex<Meter>>::default();
+        let shared = meter.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/object", listener.local_addr().unwrap());
         let log = Log::default();
@@ -52,13 +88,24 @@ impl Origin {
                 tokio::select! {
                     result = listener.accept() => {
                         let (stream, _) = result.unwrap();
-                        connections.spawn(respond(stream, len, fault, requests.clone()));
+                        let connection = Connection(shared.clone());
+                        {
+                            let mut meter = shared.lock().unwrap();
+                            meter.active += 1;
+                            meter.peak = meter.peak.max(meter.active);
+                        }
+                        connections.spawn(respond(stream, len, fault, requests.clone(), rate, connection));
                     }
                     Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 }
             }
         });
-        Self { url, log, server }
+        Self {
+            url,
+            log,
+            server,
+            meter,
+        }
     }
 
     pub fn records(&self) -> Vec<Record> {
@@ -92,7 +139,14 @@ fn slice(header: &str, len: usize) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
-async fn respond(socket: TcpStream, len: usize, fault: Fault, log: Log) -> io::Result<()> {
+async fn respond(
+    socket: TcpStream,
+    len: usize,
+    fault: Fault,
+    log: Log,
+    rate: Option<Rate>,
+    connection: Connection,
+) -> io::Result<()> {
     let mut reader = BufReader::new(socket);
     let mut lines = (&mut reader).lines();
     let mut fields = http::HeaderMap::new();
@@ -170,8 +224,26 @@ async fn respond(socket: TcpStream, len: usize, fault: Fault, log: Log) -> io::R
         _ => span.len(),
     };
     let mut payload = (span.start..span.start + count).map(byte);
+    let mut local = None;
     while payload.len() > 0 {
         let block: Vec<_> = payload.by_ref().take(65536).collect();
+        if let Some(rate) = rate {
+            // Reserve one block at a time on an absolute timeline to avoid
+            // accumulating timer rounding error. Allow up to 2 ms of timer jitter.
+            let reserve = |next: &mut Option<Instant>, bytes_per_sec: usize| {
+                let now = Instant::now();
+                let start = next.unwrap_or(now).max(now - Duration::from_millis(2));
+                let deadline =
+                    start + Duration::from_secs_f64(block.len() as f64 / bytes_per_sec as f64);
+                *next = Some(deadline);
+                deadline
+            };
+            let deadline = match rate {
+                Rate::PerConnection(bps) => reserve(&mut local, bps),
+                Rate::Aggregate(bps) => reserve(&mut connection.0.lock().unwrap().next, bps),
+            };
+            sleep_until(deadline).await;
+        }
         if matches!(fault, Fault::DelayedEnd(_)) {
             socket
                 .write_all(format!("{:x}\r\n", block.len()).as_bytes())
