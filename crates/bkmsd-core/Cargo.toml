@@ -1,0 +1,21 @@
+[package]
+name = "bkmsd-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+tokio.workspace = true
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1","native-tokio","ring","tls12"] }
+futures-util = "0.3"
+async-stream = "0.3"
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+sha2.workspace = true
