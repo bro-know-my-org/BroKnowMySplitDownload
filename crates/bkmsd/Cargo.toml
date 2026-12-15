@@ -15,6 +15,7 @@ tokio.workspace = true
 bkmsd-core = { path = "../bkmsd-core" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6"
 sha2.workspace = true
 tempfile = "3"
 url = "2"

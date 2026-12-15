@@ -17,6 +17,12 @@ struct Cli {
     /// Disable parallel acceleration.
     #[arg(long, global = true)]
     no_accelerate: bool,
+    /// Enable progressive parallel downloads.
+    #[arg(long, global = true, conflicts_with = "no_progressive")]
+    progressive: bool,
+    /// Disable progressive parallel downloads.
+    #[arg(long, global = true)]
+    no_progressive: bool,
     /// Segment size in bytes or with a unit, e.g. 2MiB.
     #[arg(long, global = true)]
     segment_size: Option<Size>,
@@ -77,6 +83,7 @@ struct Settings {
 #[serde(default, deny_unknown_fields)]
 struct DownloadSettings {
     accelerate: Option<bool>,
+    progressive: Option<bool>,
     concurrency: Option<usize>,
     segment_size: Option<Size>,
     threshold: Option<Size>,
@@ -136,6 +143,10 @@ impl FromStr for Size {
 
 impl Cli {
     fn engine_config(&self, settings: DownloadSettings) -> Result<Config> {
+        // Clap can validate each side of the subcommand before propagating global flags.
+        if self.progressive && self.no_progressive {
+            bail!("--progressive conflicts with --no-progressive");
+        }
         let mut config = Config::default();
         let concurrency = match &self.command {
             Command::Download { concurrency, .. } | Command::Serve { concurrency, .. } => {
@@ -147,6 +158,8 @@ impl Cli {
             .or(settings.concurrency)
             .unwrap_or(config.concurrency);
         config.accelerate = !self.no_accelerate && settings.accelerate.unwrap_or(config.accelerate);
+        config.progressive = self.progressive
+            || (!self.no_progressive && settings.progressive.unwrap_or(config.progressive));
         if let Some(Size(n)) = self.threshold.or(settings.threshold) {
             config.threshold = n;
         }
@@ -237,6 +250,38 @@ mod tests {
         assert_eq!(config.segment_size, 2 << 20);
         assert_eq!(config.window_size, 16 << 20);
         assert!(settings.proxy.listen.unwrap().ip().is_loopback());
+    }
+
+    #[test]
+    fn progressive_uses_engine_default_then_settings_then_flags() {
+        let cli = Cli::try_parse_from(["bkmsd", "serve"]).unwrap();
+        assert_eq!(
+            cli.engine_config(DownloadSettings::default())
+                .unwrap()
+                .progressive,
+            Config::default().progressive
+        );
+        for (enabled, flag) in [(false, "--progressive"), (true, "--no-progressive")] {
+            let settings = || {
+                toml::from_str::<Settings>(&format!("[download]\nprogressive = {enabled}"))
+                    .unwrap()
+                    .download
+            };
+            assert_eq!(cli.engine_config(settings()).unwrap().progressive, enabled);
+            let override_cli = Cli::try_parse_from(["bkmsd", "serve", flag]).unwrap();
+            assert_eq!(
+                override_cli.engine_config(settings()).unwrap().progressive,
+                !enabled
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["bkmsd", "serve", "--progressive", "--no-progressive"]).is_err()
+        );
+        if let Ok(cli) =
+            Cli::try_parse_from(["bkmsd", "--progressive", "serve", "--no-progressive"])
+        {
+            assert!(cli.engine_config(DownloadSettings::default()).is_err());
+        }
     }
 
     #[test]

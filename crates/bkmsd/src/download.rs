@@ -104,6 +104,7 @@ async fn transfer(
     let elapsed = start.elapsed().as_secs_f64();
     let digest = format!("{:x}", hasher.finalize());
     let report = json!({
+        "progressive": engine.config().progressive && stats.as_ref().is_some_and(|s| s.decision == "parallel"),
         "amplification": stats.as_ref().filter(|_| bytes > 0).map(|s| s.upstream_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / bytes as f64),
         "bytes": bytes,
         "sha256": digest,

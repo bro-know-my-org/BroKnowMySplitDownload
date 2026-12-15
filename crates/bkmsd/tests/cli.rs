@@ -111,7 +111,7 @@ async fn large_stream_exceeds_engine_budget() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bkmsd"));
     let mut child = cmd
         .kill_on_drop(true)
-        .args(["bench", &origin.url, "-c", "4"])
+        .args(["bench", &origin.url, "-c", "4", "--no-progressive"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -155,82 +155,103 @@ async fn large_stream_exceeds_engine_budget() {
 #[tokio::test]
 #[ignore = "loopback proxy cancellation experiment"]
 async fn proxy_cancel_cost() {
+    let mut baseline = 0;
+    let mut progressive = 0;
+    for (workers, part) in [(4, "2MiB"), (8, "2MiB"), (4, "512KiB")] {
+        let fixed = measure_cancel_cost(workers, part, "--no-progressive").await;
+        let ramped = measure_cancel_cost(workers, part, "--progressive").await;
+        eprintln!(
+            "workers={workers} part={part} saved_bytes={}",
+            fixed as i64 - ramped as i64
+        );
+        baseline += fixed;
+        progressive += ramped;
+    }
+    // Buffering varies by run. Compare total excess traffic across the matrix.
+    assert!(
+        progressive < baseline,
+        "extra bytes: progressive={progressive} baseline={baseline}"
+    );
+}
+
+async fn measure_cancel_cost(workers: usize, part: &str, mode: &str) -> usize {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpSocket;
     use tokio::time::sleep;
     const MIB: usize = 1 << 20;
-    for (workers, part) in [(4, "2MiB"), (8, "2MiB"), (4, "512KiB")] {
-        let origin = Origin::start(32 * MIB, Fault::DelayedEnd(Duration::from_millis(100))).await;
-        let mut proxy = Command::new(env!("CARGO_BIN_EXE_bkmsd"))
-            .kill_on_drop(true)
-            .args([
-                "serve",
-                "--listen",
-                "127.0.0.1:0",
-                "--upstream",
-                origin.url.strip_suffix("/object").unwrap(),
-                "--segment-size",
-                part,
-                "-c",
-                &workers.to_string(),
-            ])
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(proxy.stderr.take().unwrap()).lines();
-        timeout(Duration::from_secs(15), async {
-            let addr = lines.next_line().await.unwrap().unwrap();
-            let socket = TcpSocket::new_v4().unwrap();
-            socket.set_recv_buffer_size(65536).unwrap();
-            let mut socket = socket
-                .connect(
-                    addr.strip_prefix("Listening on http://")
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            socket
-                .write_all(b"GET /object HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .unwrap();
-            let mut client = BufReader::new(socket);
-            let mut line = String::new();
-            client.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with("HTTP/1.1 200 "));
-            loop {
-                line.clear();
-                assert!(client.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut prefix = vec![0; 2 * MIB];
-            client.read_exact(&mut prefix).await.unwrap();
-            assert_eq!(prefix, content(prefix.len()));
-            sleep(Duration::from_millis(600)).await;
-            drop(client);
-            sleep(Duration::from_millis(250)).await;
-            let records = origin.records();
-            let sent = records.iter().map(|r| r.sent).sum::<usize>();
-            let mut seen = std::collections::HashSet::new();
-            for r in &records {
-                assert!(seen.insert(r.range.as_deref().unwrap()));
-            }
-            assert!(sent > prefix.len() && sent < 32 * MIB + 1);
-            sleep(Duration::from_millis(200)).await;
-            assert_eq!(origin.records().len(), records.len());
-            assert_eq!(origin.records().iter().map(|r| r.sent).sum::<usize>(), sent);
-            eprintln!(
-                "workers={workers} part={part} received={} sent={sent} extra={} requests={}",
-                prefix.len(),
-                sent - prefix.len() - 1,
-                records.len()
-            );
-        })
-        .await
+    let origin = Origin::start(32 * MIB, Fault::DelayedEnd(Duration::from_millis(100))).await;
+    let mut proxy = Command::new(env!("CARGO_BIN_EXE_bkmsd"))
+        .kill_on_drop(true)
+        .args([
+            "serve",
+            mode,
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            origin.url.strip_suffix("/object").unwrap(),
+            "--segment-size",
+            part,
+            "-c",
+            &workers.to_string(),
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-        proxy.kill().await.unwrap();
-    }
+    let mut lines = BufReader::new(proxy.stderr.take().unwrap()).lines();
+    let extra = timeout(Duration::from_secs(15), async {
+        let addr = lines.next_line().await.unwrap().unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(65536).unwrap();
+        let mut socket = socket
+            .connect(
+                addr.strip_prefix("Listening on http://")
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        socket
+            .write_all(b"GET /object HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut client = BufReader::new(socket);
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "));
+        loop {
+            line.clear();
+            assert!(client.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut prefix = vec![0; 2 * MIB];
+        client.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(prefix, content(prefix.len()));
+        sleep(Duration::from_millis(600)).await;
+        drop(client);
+        sleep(Duration::from_millis(250)).await;
+        let records = origin.records();
+        let sent = records.iter().map(|r| r.sent).sum::<usize>();
+        let mut seen = std::collections::HashSet::new();
+        for r in &records {
+            assert!(seen.insert(r.range.as_deref().unwrap()));
+        }
+        assert!(sent > prefix.len() && sent < 32 * MIB + 1);
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(origin.records().len(), records.len());
+        assert_eq!(origin.records().iter().map(|r| r.sent).sum::<usize>(), sent);
+        eprintln!(
+            "mode={mode} workers={workers} part={part} received={} sent={sent} extra={} requests={}",
+            prefix.len(),
+            sent - prefix.len() - 1,
+            records.len()
+        );
+        sent - prefix.len() - 1
+    })
+    .await
+    .unwrap();
+    proxy.kill().await.unwrap();
+    extra
 }

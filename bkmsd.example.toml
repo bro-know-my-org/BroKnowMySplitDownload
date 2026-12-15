@@ -2,6 +2,7 @@
 # Sizes accept integer bytes or strings with KiB, MiB, GiB, KB, MB or GB.
 [download]
 accelerate = true
+# progressive = true
 concurrency = 4
 segment_size = "2 MiB"
 threshold = "16 MiB"

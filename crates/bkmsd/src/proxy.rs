@@ -27,6 +27,11 @@ async fn run(engine: Engine, listener: TcpListener, upstream: Uri) -> Result<()>
         tokio::select! {
             accepted = listener.accept() => {
                 let (socket, _) = accepted?;
+                // Keep loopback queuing from masking a paused progressive reader.
+                // The OS may clamp this hint. Failure leaves its normal default.
+                if engine.config().progressive && engine.config().accelerate {
+                    let _ = socket2::SockRef::from(&socket).set_send_buffer_size(128 * 1024);
+                }
                 let engine = engine.clone();
                 let upstream = upstream.clone();
                 connections.spawn(async move {
