@@ -21,3 +21,17 @@ jobs:
       - name: Verify isolated CONNECT and upstream TLS trust
         if: matrix.os == 'ubuntu-24.04'
         run: timeout 30 python3 tests/forward_tls.py
+      - name: Verify systemd unit offline
+        if: runner.os == 'Linux'
+        run: |
+          unit=packaging/systemd/bkmsd.service
+          grep -Fx 'ExecStart=%h/.local/bin/bkmsd --config %E/bkmsd/proxy.toml serve' "$unit"
+          sed 's|%h/.local/bin/bkmsd|/usr/bin/true|' "$unit" > "$RUNNER_TEMP/bkmsd.service"
+          systemd-analyze verify "$RUNNER_TEMP/bkmsd.service"
+      - name: Validate generated LaunchAgent
+        if: runner.os == 'macOS'
+        run: python3 tests/packaging_launchd.py
+      - name: Verify scheduled task with simulated Task Scheduler
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/packaging_windows.ps1

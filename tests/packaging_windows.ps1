@@ -1,0 +1,91 @@
+$ErrorActionPreference = 'Stop'
+$scriptPath = (Resolve-Path packaging/windows/bkmsd-task.ps1).Path
+$errors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$errors)
+if ($errors) { throw ($errors -join "`n") }
+
+# Shadow COM creation in the child script's command lookup scope.
+function New-Object([string]$ComObject) {
+    if ($ComObject -cne 'Schedule.Service') { throw "Unexpected COM request: $ComObject" }
+    return $scheduler
+}
+function Assert-Equal($actual, $expected) {
+    if ($actual -cne $expected) { throw "Expected [$expected], got [$actual]" }
+}
+
+$scheduler = [pscustomobject]@{
+    Definition = @{
+        RegistrationInfo = @{}; Principal = @{}; Settings = @{}
+        Triggers = [pscustomobject]@{ Item = @{} }
+        Actions = [pscustomobject]@{ Item = @{} }
+    }
+    State = 4
+    Calls = @()
+    Registration = $null
+}
+$scheduler.Definition.Triggers | Add-Member ScriptMethod Create {
+    if ($args[0] -ne 9) { throw 'Expected logon trigger' }
+    return $this.Item
+}
+$scheduler.Definition.Actions | Add-Member ScriptMethod Create {
+    if ($args[0] -ne 0) { throw 'Expected executable action' }
+    return $this.Item
+}
+$scheduler | Add-Member ScriptMethod Connect {}
+$scheduler | Add-Member ScriptMethod GetFolder {
+    if ($args[0] -ne '\') { throw 'Expected root folder' }
+    return $this
+}
+$scheduler | Add-Member ScriptMethod NewTask { return $this.Definition }
+$scheduler | Add-Member ScriptMethod RegisterTaskDefinition { $this.Registration = $args }
+$scheduler | Add-Member ScriptMethod GetTask {
+    if ($args[0] -cne $this.Registration[0]) { throw 'Wrong task name' }
+    return $this
+}
+$scheduler | Add-Member ScriptMethod Run { $this.Calls += 'run' }
+$scheduler | Add-Member ScriptMethod Stop { $this.Calls += "stop $($args[0])" }
+$scheduler | Add-Member ScriptMethod DeleteTask { $this.Calls += "delete $($args[0]) $($args[1])" }
+
+$dir = Join-Path ([IO.Path]::GetTempPath()) "BKMSD test $([guid]::NewGuid())"
+$null = [IO.Directory]::CreateDirectory($dir)
+try {
+    $exe = Join-Path $dir 'proxy test.exe'
+    $config = Join-Path $dir 'proxy test.toml'
+    [IO.File]::WriteAllText($exe, '')
+    [IO.File]::WriteAllText($config, '')
+    & $scriptPath install -Exe $exe -Config $config
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $name = "BKMSD-Serve-$sid"
+    $reg = $scheduler.Registration
+    Assert-Equal $reg[0] $name
+    Assert-Equal $reg[2] 2
+    Assert-Equal $reg[3] $sid
+    Assert-Equal $reg[4] $null
+    Assert-Equal $reg[5] 3
+    $definition = $reg[1]
+    Assert-Equal $definition.Principal.UserId $sid
+    Assert-Equal $definition.Principal.RunLevel 0
+    Assert-Equal $definition.Principal.LogonType 3
+    Assert-Equal $definition.Triggers.Item.UserId $sid
+    $action = $definition.Actions.Item
+    Assert-Equal $action.Path $exe
+    Assert-Equal $action.Arguments ('--config "{0}" serve' -f $config)
+    Assert-Equal $action.WorkingDirectory $dir
+
+    & $scriptPath start
+    $status = & $scriptPath status
+    Assert-Equal $status.Name $name
+    Assert-Equal $status.State 'Running'
+    & $scriptPath stop
+    & $scriptPath uninstall
+    $definition.RegistrationInfo.Description = "foreign task"
+    try {
+        & $scriptPath uninstall
+        throw "Unexpected uninstall success"
+    } catch {
+        if ($_.Exception.Message -notlike "Unexpected task owner marker*") { throw }
+    }
+    Assert-Equal ($scheduler.Calls -join ',') "run,stop 0,stop 0,delete $name 0"
+} finally {
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}
