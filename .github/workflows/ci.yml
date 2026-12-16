@@ -28,6 +28,8 @@ jobs:
           grep -Fx 'ExecStart=%h/.local/bin/bkmsd --config %E/bkmsd/proxy.toml serve' "$unit"
           sed 's|%h/.local/bin/bkmsd|/usr/bin/true|' "$unit" > "$RUNNER_TEMP/bkmsd.service"
           systemd-analyze verify "$RUNNER_TEMP/bkmsd.service"
+          sed 's|%h/.local/bin/bkmsd|/usr/bin/true|' packaging/systemd/bkmsd-forward.service > "$RUNNER_TEMP/bkmsd-forward.service"
+          systemd-analyze verify "$RUNNER_TEMP/bkmsd-forward.service"
           bash tests/systemd_manager.sh
       - name: Validate generated LaunchAgent
         if: runner.os == 'macOS'

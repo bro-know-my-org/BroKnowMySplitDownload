@@ -2,14 +2,22 @@
 set -eu
 
 unit=bkmsd.service
+mode=serve
+config_name=proxy.toml
+if [[ ${1:-} == --forward ]]; then
+    unit=bkmsd-forward.service
+    mode=forward
+    config_name=forward.toml
+    shift
+fi
 usage() {
-    echo "用法: ${0##*/} {check|start|stop|restart|status|logs}" >&2
+    echo "用法: ${0##*/} [--forward] {check|start|stop|restart|status|logs}" >&2
     exit 2
 }
 
 check_config() {
-    local config="${XDG_CONFIG_HOME:-$HOME/.config}/bkmsd/proxy.toml"
-    "$HOME/.local/bin/bkmsd" --config "$config" serve --check
+    local config="${XDG_CONFIG_HOME:-$HOME/.config}/bkmsd/$config_name"
+    "$HOME/.local/bin/bkmsd" --config "$config" "$mode" --check
 }
 
 [[ $# == 1 ]] || usage

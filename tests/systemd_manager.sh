@@ -12,7 +12,7 @@ cat > "$HOME/.local/bin/bkmsd" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 echo check >> "$TRACE"
-[[ $# == 4 && $1 == --config && $2 == "$EXPECTED_CONFIG" && $3 == serve && $4 == --check ]]
+[[ $# == 4 && $1 == --config && $2 == "$EXPECTED_CONFIG" && $3 == "${EXPECTED_MODE:-serve}" && $4 == --check ]]
 if [[ $(<"$2") != valid ]]; then
     echo 'invalid config' >&2
     exit 17
@@ -63,3 +63,12 @@ expect 0 'systemctl --user stop bkmsd.service' stop
 expect 2 ''
 expect 2 '' unknown
 expect 2 '' check extra
+
+export EXPECTED_CONFIG="$XDG_CONFIG_HOME/bkmsd/forward.toml" EXPECTED_MODE=forward
+echo valid > "$EXPECTED_CONFIG"
+expect 0 check --forward check
+expect 0 $'check\nsystemctl --user start bkmsd-forward.service' --forward start
+echo invalid > "$EXPECTED_CONFIG"
+expect 17 check --forward restart
+expect 0 'systemctl --user stop bkmsd-forward.service' --forward stop
+expect 2 '' --forward
