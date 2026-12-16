@@ -27,6 +27,7 @@ pub enum Fault {
     ChangeEtag,
     SlowHead(Duration),
     DelayedEnd(Duration),
+    WeakNetwork(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +114,11 @@ impl Origin {
         }
     }
 
+    // Only call between completed batches, when no response is updating the log.
+    pub fn take_records(&self) -> Vec<Record> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
     pub fn records(&self) -> Vec<Record> {
         self.log.lock().unwrap().clone()
     }
@@ -176,22 +182,37 @@ async fn respond(
     let field = |name: &str| fields.get(name)?.to_str().ok().map(String::from);
     let range = field("range");
     let probe = range.as_deref() == Some("bytes=0-0");
-    let (index, first_data) = {
+    let (index, first_data, attempt) = {
         let mut records = log.lock().unwrap();
-        let first = records
+        let attempt = records
             .iter()
-            .all(|r| r.range.as_deref() == Some("bytes=0-0"));
+            .filter(|r| r.range.as_deref() != Some("bytes=0-0"))
+            .take(if matches!(fault, Fault::WeakNetwork(_)) {
+                2
+            } else {
+                1
+            })
+            .count();
         records.push(Record {
             range: range.clone(),
             if_match: field("if-match"),
             accept_encoding: field("accept-encoding"),
             sent: 0,
         });
-        (records.len() - 1, first)
+        (records.len() - 1, attempt == 0, attempt)
     };
 
     let fault = if probe && !matches!(fault, Fault::IgnoreRange | Fault::WeakTag) {
         Fault::None
+    } else if let Fault::WeakNetwork(seed) = fault {
+        // Count data attempts separately so concurrent probes cannot consume a cut.
+        let random = seed.wrapping_add(attempt as u32).wrapping_mul(0x9e3779b9);
+        sleep(Duration::from_millis(3 + u64::from(random % 11))).await;
+        if attempt < 2 {
+            Fault::ShortAlways(8192 + (random >> 16) as usize)
+        } else {
+            Fault::DelayedEnd(Duration::from_millis(20))
+        }
     } else {
         fault
     };

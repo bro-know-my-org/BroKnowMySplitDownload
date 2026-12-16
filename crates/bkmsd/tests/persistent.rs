@@ -1,3 +1,9 @@
+#[path = "persistent/matrix.rs"]
+mod matrix;
+#[cfg(target_os = "linux")]
+#[path = "persistent/pressure.rs"]
+mod pressure;
+
 #[path = "../../bkmsd-core/tests/support/mod.rs"]
 mod support;
 
@@ -13,6 +19,10 @@ use tokio::{
 const LEN: usize = 1024 * 1024;
 
 async fn serve(origin: &Origin, dir: &Path) -> (Child, String) {
+    serve_with_capacity(origin, dir, "8").await
+}
+
+async fn serve_with_capacity(origin: &Origin, dir: &Path, mib: &str) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_bkmsd"))
         .kill_on_drop(true)
         .args([
@@ -26,7 +36,7 @@ async fn serve(origin: &Origin, dir: &Path) -> (Child, String) {
         .arg(dir)
         .args([
             "--cache-mib",
-            "8",
+            mib,
             "--listen",
             "127.0.0.1:0",
             "--upstream",
@@ -72,12 +82,17 @@ async fn get(addr: &str, range: Option<&str>, span: Range<usize>, expected: &[u8
     }
     assert_eq!(
         content_range,
-        range.map(|_| format!("bytes {}-{}/{LEN}", span.start, span.end - 1))
+        range.map(|_| format!("bytes {}-{}/{}", span.start, span.end - 1, expected.len()))
     );
-    let mut body = Vec::new();
-    reader.read_to_end(&mut body).await.unwrap();
-    assert_eq!(body.len(), span.len());
-    assert!(body == expected[span], "response bytes differ from origin");
+    let mut buf = vec![0; span.len().clamp(1, 65536)];
+    for chunk in expected[span].chunks(buf.len()) {
+        reader.read_exact(&mut buf[..chunk.len()]).await.unwrap();
+        assert!(
+            &buf[..chunk.len()] == chunk,
+            "response bytes differ from origin"
+        );
+    }
+    assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
 }
 
 fn assert_fetches(origin: &Origin, gets: usize, union: Range<usize>) {
@@ -163,6 +178,63 @@ async fn killed_writer_keeps_only_committed_extents() {
         get(&addr, None, 0..LEN, &content(LEN)).await;
         let sent: usize = origin.records()[before..].iter().map(|r| r.sent).sum();
         assert_eq!(sent, LEN - committed + 1);
+        proxy.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn weak_network_retries_are_shared_by_slow_and_normal_readers() {
+    timeout(Duration::from_secs(30), async {
+        let len = 5 * LEN;
+        let origin = Origin::start(len, Fault::WeakNetwork(0x75ab)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let expected = content(len);
+        let (mut proxy, addr) = serve(&origin, dir.path()).await;
+        let mut socket = TcpStream::connect(&addr).await.unwrap();
+        socket2::SockRef::from(&socket)
+            .set_recv_buffer_size(65536)
+            .unwrap();
+        socket
+            .write_all(b"GET /object HTTP/1.1\r\nHost: cache.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        }
+        let slow = async {
+            let mut block = vec![0; 16384];
+            for chunk in expected.chunks(block.len()) {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                reader.read_exact(&mut block[..chunk.len()]).await.unwrap();
+                assert!(block[..chunk.len()] == *chunk);
+            }
+            assert_eq!(reader.read(&mut block).await.unwrap(), 0);
+        };
+        tokio::join!(slow, get(&addr, None, 0..len, &expected));
+
+        let records = origin.records();
+        let data: Vec<_> = records
+            .iter()
+            .filter(|r| r.range.as_deref() != Some("bytes=0-0"))
+            .collect();
+        let sent: usize = data.iter().map(|r| r.sent).sum();
+        // At most one replayed segment per interrupted response.
+        assert!((len..=len + 2 * 128 * 1024).contains(&sent), "{sent}");
+        assert!(data.len() <= len / (128 * 1024) + 2, "{}", data.len());
+        for record in &data[..2] {
+            assert!((8192..8192 + 65536).contains(&record.sent));
+        }
+        get(&addr, None, 0..len, &expected).await;
+        let after = origin.records();
+        assert_eq!(after.len(), records.len() + 1);
+        assert_eq!(after.last().unwrap().range.as_deref(), Some("bytes=0-0"));
         proxy.kill().await.unwrap();
     })
     .await
