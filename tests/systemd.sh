@@ -1,27 +1,35 @@
 #!/usr/bin/env bash
 # Run from the repository root after cargo build --release.
 set -euo pipefail
+case "${1:-}" in
+    "") template=bkmsd.service; mode=serve; config=proxy.toml ;;
+    --forward) template=bkmsd-forward.service; mode=forward; config=forward.toml ;;
+    *) echo "Usage: $0 [--forward]" >&2; exit 2 ;;
+esac
 dir=$(mktemp -d)
 unit="bkmsd-test-${dir##*/}.service"
 file="${XDG_RUNTIME_DIR:?}/systemd/user/$unit"
 cleanup() {
     systemctl --user stop "$unit" || true
     systemctl --user reset-failed "$unit" 2>/dev/null || true
-    rm -f "$file" "$dir/proxy.toml" "$dir/bkmsd"
+    rm -f "$file" "$dir/$config" "$dir/bkmsd"
     rmdir "$dir"
 }
 trap cleanup EXIT
 mkdir -p "$(dirname "$file")"
 ln -s "$PWD/target/release/bkmsd" "$dir/bkmsd"
-cat > "$dir/proxy.toml" <<'TOML'
+cat > "$dir/$config" <<'TOML'
 [proxy]
 stats_secs = 1
 listen = "127.0.0.1:0"
 upstream = "http://127.0.0.1:1"
+[forward]
+stats_secs = 1
+listen = "127.0.0.1:0"
 TOML
-sed "s|%h/.local/bin/bkmsd|$dir/bkmsd|;s|%E/bkmsd/proxy.toml|$dir/proxy.toml|" \
-    packaging/systemd/bkmsd.service > "$file"
-"$dir/bkmsd" --config "$dir/proxy.toml" serve --check
+sed "s|%h/.local/bin/bkmsd|$dir/bkmsd|;s|%E/bkmsd/$config|$dir/$config|" \
+    "packaging/systemd/$template" > "$file"
+"$dir/bkmsd" --config "$dir/$config" "$mode" --check
 systemd-analyze --user verify "$file"
 property() {
     systemctl --user show "$unit" -p "$1" --value
