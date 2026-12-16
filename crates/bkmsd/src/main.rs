@@ -1,6 +1,8 @@
 mod cache;
 mod download;
+mod extents;
 mod forward;
+mod persistent;
 mod proxy;
 mod prune;
 mod resume;
@@ -109,6 +111,12 @@ enum Command {
     },
     /// Run a reverse proxy for a fixed upstream origin.
     Serve {
+        /// Persist verified anonymous ranges in a dedicated, exclusive directory.
+        #[arg(long, conflicts_with = "coalesce_dir")]
+        cache_dir: Option<PathBuf>,
+        /// Maximum stored payload in MiB. Oldest extents are removed first.
+        #[arg(long, default_value_t = 1024, requires = "cache_dir")]
+        cache_mib: u32,
         /// Share active anonymous downloads via a private temporary directory.
         #[arg(long)]
         coalesce_dir: Option<PathBuf>,
@@ -326,6 +334,8 @@ async fn execute(
             upstream,
             coalesce_dir,
             coalesce_mib,
+            cache_dir,
+            cache_mib,
             ..
         } => {
             let listen = listen
@@ -342,7 +352,16 @@ async fn execute(
             let pool = coalesce_dir
                 .map(|dir| share::Pool::new(dir, coalesce_mib))
                 .transpose()?;
-            proxy::serve(Engine::new(config)?, listen, upstream, pool).await
+            let mut engine = Engine::new(config)?;
+            if let Some(dir) = cache_dir {
+                if !engine.config().accelerate {
+                    bail!("persistent proxy cache requires acceleration");
+                }
+                let store =
+                    persistent::Persistent::open(dir, cache_mib, engine.config().segment_size)?;
+                engine = engine.with_cache(std::sync::Arc::new(store));
+            }
+            proxy::serve(engine, listen, upstream, pool).await
         }
     }
 }

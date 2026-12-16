@@ -26,15 +26,21 @@ pub fn key<B>(req: &Request<B>) -> Option<String> {
 
 pub fn length<B>(res: &Response<B>) -> Option<u64> {
     let h = res.headers();
-    let excluded = [
-        SET_COOKIE,
-        CONTENT_RANGE,
-        TRANSFER_ENCODING,
-        PRAGMA,
-        TRAILER,
-    ];
-    if res.status() != StatusCode::OK
-        || excluded.iter().any(|name| h.contains_key(name))
+    if res.status() != StatusCode::OK || h.contains_key(CONTENT_RANGE) {
+        return None;
+    }
+    cacheable(h)?;
+    let mut lengths = h.get_all(CONTENT_LENGTH).iter();
+    let raw = lengths.next()?.to_str().ok()?;
+    if lengths.next().is_some() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok().filter(|&len| len > 0)
+}
+
+pub fn cacheable(h: &http::HeaderMap) -> Option<()> {
+    let excluded = [SET_COOKIE, TRANSFER_ENCODING, PRAGMA, TRAILER];
+    if excluded.iter().any(|name| h.contains_key(name))
         || h.get_all(CONTENT_ENCODING)
             .iter()
             .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
@@ -68,12 +74,7 @@ pub fn length<B>(res: &Response<B>) -> Option<u64> {
     if tags.next().is_some() || tag.iter().any(|&b| b < 0x21 || b == b'"' || b == 0x7f) {
         return None;
     }
-    let mut lengths = h.get_all(CONTENT_LENGTH).iter();
-    let raw = lengths.next()?.to_str().ok()?;
-    if lengths.next().is_some() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse().ok().filter(|&len| len > 0)
+    Some(())
 }
 
 #[cfg(test)]
