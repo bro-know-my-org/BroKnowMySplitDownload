@@ -21,6 +21,7 @@ use tokio::{
 
 #[derive(Clone)]
 pub struct Pool {
+    pub reporter: crate::telemetry::Reporter,
     dir: PathBuf,
     budget: Arc<Semaphore>,
     active: Arc<Mutex<HashMap<String, watch::Sender<State>>>>,
@@ -73,6 +74,7 @@ impl Pool {
         std::fs::create_dir_all(&dir)?;
         NamedTempFile::new_in(&dir)?;
         Ok(Self {
+            reporter: Default::default(),
             dir,
             budget: Arc::new(Semaphore::new(mib as usize)),
             active: Default::default(),
@@ -115,7 +117,12 @@ impl Pool {
         };
         let state = rx.wait_for(|s| !matches!(s, State::Pending)).await?.clone();
         if let State::Ready(spool, _) = state {
-            return spool.response(rx).await;
+            let counters = if original.is_none() {
+                self.reporter.0.clone()
+            } else {
+                None
+            };
+            return spool.response(rx, counters).await;
         }
         // Non-shareable metadata: only the initiator may use the original response.
         match original {
@@ -193,7 +200,11 @@ impl Flight {
 }
 
 impl Spool {
-    async fn response(self: Arc<Self>, mut rx: watch::Receiver<State>) -> Result<Response<Body>> {
+    async fn response(
+        self: Arc<Self>,
+        mut rx: watch::Receiver<State>,
+        counters: Option<Arc<crate::telemetry::Counters>>,
+    ) -> Result<Response<Body>> {
         let source = self.clone();
         let mut file = File::from_std(spawn_blocking(move || source.file.reopen()).await??);
         let headers = self.headers.clone();
@@ -207,6 +218,9 @@ impl Spool {
                 while pos < end {
                     let mut buf = vec![0; (end - pos).min(65536) as usize];
                     file.read_exact(&mut buf).await?;
+                    if let Some(stats) = &counters {
+                        stats.shared_bytes.fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                     pos += buf.len() as u64;
                     yield Frame::data(Bytes::from(buf));
                 }
@@ -257,11 +271,11 @@ mod tests {
         };
         let mut other = spool
             .clone()
-            .response(rx.clone())
+            .response(rx.clone(), None)
             .await
             .unwrap()
             .into_body();
-        let mut reader = spool.response(rx).await.unwrap().into_body();
+        let mut reader = spool.response(rx, None).await.unwrap().into_body();
         assert_eq!(pool.budget.available_permits(), 0);
         for body in [&mut reader, &mut other] {
             let prefix = body.frame().await.unwrap().unwrap().into_data().unwrap();

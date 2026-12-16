@@ -30,6 +30,7 @@ struct Stripe {
 }
 
 pub struct Persistent {
+    pub reporter: crate::telemetry::Reporter,
     store: Arc<Mutex<Store>>,
     stripes: Vec<Stripe>,
     block: u64,
@@ -45,6 +46,7 @@ impl Persistent {
         );
         let store = Store::open(dir.join("bkmsd-extents-v1"), limit)?;
         Ok(Self {
+            reporter: Default::default(),
             store: Arc::new(Mutex::new(store)),
             stripes: (0..1024)
                 .map(|_| Stripe {
@@ -94,6 +96,7 @@ impl SegmentCache for Persistent {
         source: &'a dyn SegmentSource,
     ) -> SegmentFuture<'a, Bytes> {
         Box::pin(async move {
+            use std::sync::atomic::Ordering::Relaxed;
             let block = span.start / self.block;
             ensure!(
                 (span.end - 1) / self.block == block,
@@ -117,6 +120,9 @@ impl SegmentCache for Persistent {
                 && fill.key == key
                 && fill.span == span
             {
+                if let Some(stats) = &self.reporter.0 {
+                    stats.shared_bytes.fetch_add(len as u64, Relaxed);
+                }
                 return Ok(fill.bytes);
             }
             let original = span.clone();
@@ -126,7 +132,12 @@ impl SegmentCache for Persistent {
                 let range = span.clone();
                 let id = key.to_owned();
                 let data = match self.disk(move |store| store.lookup(&id, range)).await? {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => {
+                        if let Some(stats) = &self.reporter.0 {
+                            stats.cache_hit_bytes.fetch_add(bytes.len() as u64, Relaxed);
+                        }
+                        bytes
+                    }
                     Err(end) => {
                         let start = span.start;
                         let (bytes, allowed) = source.fetch_gap(start..end).await?;
@@ -139,9 +150,16 @@ impl SegmentCache for Persistent {
                             // until publication finishes, even if the last reader disappears.
                             let hold = guard.clone();
                             let protected = tail.clone();
+                            let stats = self.reporter.0.clone();
                             self.disk(move |store| {
                                 let _hold = hold;
-                                store.insert_for_scan(&id, start_to_store, payload, protected)
+                                store.insert_for_scan(&id, start_to_store, payload, protected)?;
+                                if let Some(stats) = stats {
+                                    stats
+                                        .cache_write_bytes
+                                        .fetch_add(end - start_to_store, Relaxed);
+                                }
+                                Ok(())
                             })
                             .await?;
                         }

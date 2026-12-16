@@ -92,6 +92,8 @@ async fn overlapping_gets(case: Case) {
         ])
         .arg(dir.path())
         .args([
+            "--stats-secs",
+            "1",
             "--coalesce-mib",
             if matches!(case, Case::OverBudget) {
                 "1"
@@ -145,6 +147,16 @@ async fn overlapping_gets(case: Case) {
     assert_fetches(&origin, count);
     check_body(get(addr).await, &expected).await;
     assert_fetches(&origin, count + 1);
+    if matches!(case, Case::Pause | Case::OverBudget) {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if snapshot["upstream_bytes"] == (count + 1) * (LEN + 1) {
+                assert_eq!(snapshot["shared_bytes"], if count == 1 { LEN } else { 0 });
+                break;
+            }
+        }
+    }
     proxy.kill().await.unwrap();
 }
 

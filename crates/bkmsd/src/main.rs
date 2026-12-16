@@ -10,6 +10,7 @@ mod resume;
 mod service;
 mod share;
 mod share_policy;
+mod telemetry;
 mod tls;
 
 use std::{net::SocketAddr, path::PathBuf, str::FromStr};
@@ -97,6 +98,9 @@ enum Command {
     },
     /// Loopback HTTP proxy. CONNECT tunnels are opaque unless explicitly configured.
     Forward {
+        /// Emit aggregate proxy counters as JSON to stderr every N seconds (0 disables).
+        #[arg(long)]
+        stats_secs: Option<u32>,
         #[arg(long, default_value = "127.0.0.1:8899")]
         listen: SocketAddr,
         #[arg(short, long)]
@@ -113,6 +117,9 @@ enum Command {
     },
     /// Run a reverse proxy for a fixed upstream origin.
     Serve {
+        /// Emit aggregate proxy counters as JSON to stderr every N seconds (0 disables).
+        #[arg(long)]
+        stats_secs: Option<u32>,
         /// Validate and print effective service settings without starting the proxy.
         #[arg(long)]
         check: bool,
@@ -150,6 +157,7 @@ struct DownloadSettings {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProxySettings {
+    stats_secs: Option<u32>,
     listen: Option<SocketAddr>,
     upstream: Option<String>,
     cache_dir: Option<PathBuf>,
@@ -288,9 +296,28 @@ async fn main() -> Result<()> {
         std::future::pending::<()>().await;
     };
     let (shutdown, stop) = tokio::sync::watch::channel(());
-    let task = execute(cli.command, config, settings.proxy, reporting, stop);
+    let seconds = match &cli.command {
+        Command::Serve {
+            check: false,
+            stats_secs,
+            ..
+        } => stats_secs.or(settings.proxy.stats_secs),
+        Command::Forward { stats_secs, .. } => *stats_secs,
+        _ => None,
+    }
+    .unwrap_or_default();
+    let reporter = telemetry::Reporter((seconds > 0).then(Default::default));
+    let task = execute(
+        cli.command,
+        config,
+        settings.proxy,
+        reporting,
+        stop,
+        &reporter,
+    );
     tokio::pin!(task);
     let reason = tokio::select! {
+        _ = reporter.periodic(seconds) => unreachable!(),
         _ = termination => "terminated",
         result = &mut task => return result,
         signal = tokio::signal::ctrl_c() => {
@@ -306,16 +333,18 @@ async fn main() -> Result<()> {
         task.await?;
         // CONNECT upgrades outlive their HTTP connection task.
         shutdown.closed().await;
-        Ok(())
+        Ok::<_, anyhow::Error>(())
     };
-    tokio::select! {
-        result = drain => result,
+    let phase = tokio::select! {
+        result = drain => { result?; "stopped" },
         _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
             eprintln!("Shutdown deadline reached, closing remaining connections");
-            Ok(())
+            "timeout"
         }
-        signal = tokio::signal::ctrl_c() => { signal?; Ok(()) }
-    }
+        signal = tokio::signal::ctrl_c() => { signal?; "interrupted" }
+    };
+    reporter.emit(phase);
+    Ok(())
 }
 
 async fn execute(
@@ -324,6 +353,7 @@ async fn execute(
     proxy: ProxySettings,
     reporting: download::Reporting,
     stop: lifecycle::Shutdown,
+    reporter: &telemetry::Reporter,
 ) -> Result<()> {
     match command {
         Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib).await,
@@ -367,7 +397,13 @@ async fn execute(
                 (None, None, None) => None,
                 _ => bail!("TLS origin, certificate and key must be provided together"),
             };
-            forward::serve(Engine::new(config)?, listen, endpoint, stop).await
+            forward::serve(
+                reporter.attach(Engine::new(config)?),
+                listen,
+                endpoint,
+                stop,
+            )
+            .await
         }
         Command::Serve {
             listen,
@@ -400,7 +436,7 @@ async fn execute(
                 );
                 return Ok(());
             }
-            let (engine, pool) = storage.open(engine)?;
+            let (engine, pool) = storage.open(reporter.attach(engine), reporter)?;
             proxy::serve(engine, listen, upstream, pool, stop).await
         }
     }

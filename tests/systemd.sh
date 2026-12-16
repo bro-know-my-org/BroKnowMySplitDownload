@@ -15,11 +15,13 @@ mkdir -p "$(dirname "$file")"
 ln -s "$PWD/target/release/bkmsd" "$dir/bkmsd"
 cat > "$dir/proxy.toml" <<'TOML'
 [proxy]
+stats_secs = 1
 listen = "127.0.0.1:0"
 upstream = "http://127.0.0.1:1"
 TOML
 sed "s|%h/.local/bin/bkmsd|$dir/bkmsd|;s|%E/bkmsd/proxy.toml|$dir/proxy.toml|" \
     packaging/systemd/bkmsd.service > "$file"
+"$dir/bkmsd" --config "$dir/proxy.toml" serve --check
 systemd-analyze --user verify "$file"
 property() {
     systemctl --user show "$unit" -p "$1" --value
@@ -45,3 +47,14 @@ wait_ready "$pid"
 systemctl --user stop "$unit"
 test "$(property ActiveState)" = inactive
 test "$(property Result)" = success
+
+# journald may index the last line just after systemctl reports inactive.
+for ((i=0; i<30; i++)); do
+    if journalctl --user -u "$unit" "_PID=$pid" -o cat --no-pager |
+        grep -F '"event":"proxy_stats"' | grep -Fq '"phase":"stopped"'; then
+        exit 0
+    fi
+    sleep 0.1
+done
+echo "Missing final service counters" >&2
+exit 1

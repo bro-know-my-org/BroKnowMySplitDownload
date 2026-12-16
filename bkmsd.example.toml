@@ -18,3 +18,6 @@ upstream = "https://example.org"
 # cache_mib = 1024
 # coalesce_dir = "cache/inflight"
 # coalesce_mib = 1024
+
+# Aggregate proxy counters on stderr, in seconds. Zero disables reporting.
+# stats_secs = 30

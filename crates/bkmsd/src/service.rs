@@ -93,12 +93,21 @@ impl Mode {
         }
     }
 
-    pub fn open(self, engine: Engine) -> Result<(Engine, Option<Pool>)> {
+    pub fn open(
+        self,
+        engine: Engine,
+        reporter: &crate::telemetry::Reporter,
+    ) -> Result<(Engine, Option<Pool>)> {
         match self {
             Self::Direct => Ok((engine, None)),
-            Self::Coalesce(dir, mib) => Ok((engine, Some(Pool::new(dir, mib)?))),
+            Self::Coalesce(dir, mib) => {
+                let mut pool = Pool::new(dir, mib)?;
+                pool.reporter = reporter.clone();
+                Ok((engine, Some(pool)))
+            }
             Self::Persistent(dir, mib) => {
-                let cache = Persistent::open(dir, mib, engine.config().segment_size)?;
+                let mut cache = Persistent::open(dir, mib, engine.config().segment_size)?;
+                cache.reporter = reporter.clone();
                 Ok((engine.with_cache(Arc::new(cache)), None))
             }
         }
