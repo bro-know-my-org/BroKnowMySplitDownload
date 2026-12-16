@@ -1,5 +1,5 @@
 name: Rust
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,14 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release
+      - name: Select Python for native packaging
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify native preview archive
+        run: |
+          python packaging/dist.py
+          python tests/dist_smoke.py target/dist
       - name: Verify isolated CONNECT and upstream TLS trust
         if: matrix.os == 'ubuntu-24.04'
         run: timeout 30 python3 tests/forward_tls.py
@@ -49,3 +57,12 @@ jobs:
       - name: Smoke test idle heap samples
         if: matrix.os == 'ubuntu-24.04'
         run: BKMSD_ROUNDS=2 cargo test --release --locked -p bkmsd --features heap-profile --test persistent pressure -- --ignored --nocapture
+      - name: Retain verified preview on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bkmsd-preview-${{ matrix.os }}
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
