@@ -1,0 +1,15 @@
+[Unit]
+Description=BKMSD loopback reverse proxy
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/bkmsd --config %E/bkmsd/proxy.toml serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

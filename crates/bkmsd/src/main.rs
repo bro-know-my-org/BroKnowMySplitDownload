@@ -266,17 +266,25 @@ async fn main() -> Result<()> {
     }
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let serving = matches!(cli.command, Command::Serve { .. } | Command::Forward { .. });
     let termination = async {
         #[cfg(unix)]
         terminate.recv().await;
         #[cfg(not(unix))]
         std::future::pending::<()>().await;
     };
-    tokio::select! {
-        _ = termination => bail!("terminated"),
-        result = execute(cli.command, config, settings.proxy, reporting) => result,
-        signal = tokio::signal::ctrl_c() => { signal?; bail!("interrupted") }
+    let reason = tokio::select! {
+        _ = termination => "terminated",
+        result = execute(cli.command, config, settings.proxy, reporting) => return result,
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            "interrupted"
+        }
+    };
+    if !serving {
+        bail!("{reason}");
     }
+    Ok(())
 }
 
 async fn execute(
