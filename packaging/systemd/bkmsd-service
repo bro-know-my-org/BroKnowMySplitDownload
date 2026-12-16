@@ -3,13 +3,25 @@ set -eu
 
 unit=bkmsd.service
 usage() {
-    echo "用法: ${0##*/} {start|stop|restart|status|logs}" >&2
+    echo "用法: ${0##*/} {check|start|stop|restart|status|logs}" >&2
     exit 2
+}
+
+check_config() {
+    local config="${XDG_CONFIG_HOME:-$HOME/.config}/bkmsd/proxy.toml"
+    "$HOME/.local/bin/bkmsd" --config "$config" serve --check
 }
 
 [[ $# == 1 ]] || usage
 case "$1" in
-    start|stop|restart)
+    check)
+        check_config
+        ;;
+    start|restart)
+        check_config >/dev/null
+        exec systemctl --user "$1" "$unit"
+        ;;
+    stop)
         exec systemctl --user "$1" "$unit"
         ;;
     status)
