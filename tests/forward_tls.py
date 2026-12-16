@@ -1,6 +1,7 @@
 """Linux loopback TLS integration. Run with uv run --no-project tests/forward_tls.py."""
 import http.client
 import http.server
+import json
 import os
 import ssl
 import subprocess
@@ -41,9 +42,35 @@ def run(directory):
         args = [binary, "forward", "--listen", "127.0.0.1:0", "--threshold", "1",
                 "--segment-size", "256KiB", "--tls-origin", f"localhost:{port}",
                 "--tls-cert", "proxy.pem", "--tls-key", "proxy.key"]
+        config = directory / "forward.toml"
+        config.write_text(f"""[download]
+threshold = 1
+segment_size = "256KiB"
+[forward]
+listen = "127.0.0.1:0"
+tls_origin = "localhost:{port}"
+tls_cert = "proxy.pem"
+tls_key = "proxy.key"
+""")
+        configured = [binary, "--config", config, "forward"]
+        # Use a different working directory to test config-relative paths.
+        def check(*extra):
+            return subprocess.run([*configured, "--check", *extra], cwd=directory.parent,
+                                  timeout=5, capture_output=True, text=True)
+
+        result = check()
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {
+            "listen": "127.0.0.1:0", "stats_secs": 0, "tls_origin": f"localhost:{port}"
+        }
+        assert check("--tls-key", directory/"proxy.key").returncode != 0
+        mismatch = check("--tls-origin", f"localhost:{port}", "--tls-cert",
+                         directory/"proxy.pem", "--tls-key", directory/"origin.key")
+        assert mismatch.returncode != 0 and not mismatch.stdout
+        assert not ranges
         for trusted in (False, True):
             env = dict(os.environ, SSL_CERT_FILE=str(directory/("origin.pem" if trusted else "proxy.pem")))
-            with subprocess.Popen(args, cwd=directory, stderr=subprocess.PIPE, text=True, env=env) as proxy:
+            with subprocess.Popen(configured if trusted else args, cwd=directory, stderr=subprocess.PIPE, text=True, env=env) as proxy:
                 try:
                     line = proxy.stderr.readline()
                     assert line.startswith("Listening on http://"), line

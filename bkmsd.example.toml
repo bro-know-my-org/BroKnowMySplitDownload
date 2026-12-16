@@ -21,3 +21,12 @@ upstream = "https://example.org"
 
 # Aggregate proxy counters on stderr, in seconds. Zero disables reporting.
 # stats_secs = 30
+
+# Only used by the forward subcommand. CONNECT tunnels are opaque by default.
+[forward]
+listen = "127.0.0.1:8899"
+stats_secs = 0
+# For a single operator-managed TLS endpoint, configure all three together.
+# tls_origin = "downloads.example.org:443"
+# tls_cert = "certs/server.pem"
+# tls_key = "certs/server.key"

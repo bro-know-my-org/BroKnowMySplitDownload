@@ -1,10 +1,11 @@
 use std::{
     convert::Infallible,
     net::{Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bkmsd_core::{Body, Engine};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header, uri::Authority};
@@ -19,16 +20,70 @@ use tokio::{
 
 use crate::tls::Endpoint;
 
+#[derive(Default, clap::Args, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Options {
+    /// Emit aggregate HTTP counters to stderr every N seconds (0 disables).
+    #[arg(long)]
+    pub stats_secs: Option<u32>,
+    /// Loopback listener (default 127.0.0.1:8899).
+    #[arg(long)]
+    listen: Option<SocketAddr>,
+    /// Terminate TLS only for this exact DNS name and port.
+    #[arg(long, value_name="HOST:PORT", requires_all=["tls_cert","tls_key"])]
+    tls_origin: Option<String>,
+    /// PEM server certificate chain.
+    #[arg(long, requires = "tls_origin")]
+    tls_cert: Option<PathBuf>,
+    /// PEM server key for the configured origin.
+    #[arg(long, requires = "tls_origin")]
+    tls_key: Option<PathBuf>,
+}
+
+impl Options {
+    pub fn merge(&mut self, file: Self, path: Option<&Path>) {
+        self.listen = self.listen.or(file.listen);
+        self.stats_secs = self.stats_secs.or(file.stats_secs);
+        // Never combine an origin from one source with credentials from another.
+        if self.tls_origin.is_none() {
+            let base = path.and_then(Path::parent).unwrap_or(Path::new(""));
+            self.tls_origin = file.tls_origin;
+            self.tls_cert = file.tls_cert.map(|p| base.join(p));
+            self.tls_key = file.tls_key.map(|p| base.join(p));
+        }
+    }
+}
+
 pub async fn serve(
     engine: Engine,
-    listen: SocketAddr,
-    tls: Option<Endpoint>,
+    options: Options,
+    check: bool,
     stop: crate::lifecycle::Shutdown,
 ) -> Result<()> {
+    let listen = options.listen.unwrap_or(([127, 0, 0, 1], 8899).into());
     ensure!(
         listen.ip().is_loopback(),
         "proxy requires a loopback address"
     );
+    let tls = match (&options.tls_origin, options.tls_cert, options.tls_key) {
+        (Some(origin), Some(cert), Some(key)) => Some(Endpoint::load(
+            origin.parse().context("invalid TLS origin")?,
+            cert,
+            key,
+        )?),
+        (None, None, None) => None,
+        _ => anyhow::bail!("TLS origin, certificate and key must be provided together"),
+    };
+    if check {
+        println!(
+            "{}",
+            serde_json::json!({
+                "listen": listen, "stats_secs": options.stats_secs.unwrap_or_default(),
+                "tls_origin": options.tls_origin,
+            })
+        );
+        return Ok(());
+    }
     let listener = TcpListener::bind(listen).await?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
     crate::lifecycle::accept(listener, stop, |socket, mut stop| {

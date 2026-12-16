@@ -98,22 +98,13 @@ enum Command {
     },
     /// Loopback HTTP proxy. CONNECT tunnels are opaque unless explicitly configured.
     Forward {
-        /// Emit aggregate proxy counters as JSON to stderr every N seconds (0 disables).
+        /// Validate the listener and optional TLS identity without binding.
         #[arg(long)]
-        stats_secs: Option<u32>,
-        #[arg(long, default_value = "127.0.0.1:8899")]
-        listen: SocketAddr,
+        check: bool,
         #[arg(short, long)]
         concurrency: Option<usize>,
-        /// Terminate TLS only for this exact DNS name and port using your server certificate.
-        #[arg(long, value_name="HOST:PORT", requires_all=["tls_cert","tls_key"])]
-        tls_origin: Option<http::uri::Authority>,
-        /// PEM server certificate chain.
-        #[arg(long, requires = "tls_origin")]
-        tls_cert: Option<PathBuf>,
-        /// PEM server key for the configured origin.
-        #[arg(long, requires = "tls_origin")]
-        tls_key: Option<PathBuf>,
+        #[command(flatten)]
+        options: forward::Options,
     },
     /// Run a reverse proxy for a fixed upstream origin.
     Serve {
@@ -140,6 +131,7 @@ enum Command {
 struct Settings {
     download: DownloadSettings,
     proxy: ProxySettings,
+    forward: forward::Options,
 }
 
 #[derive(Default, Deserialize)]
@@ -250,30 +242,35 @@ impl Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let settings: Settings = match &cli.config {
         Some(path) => {
             let input = std::fs::read_to_string(path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
             let mut settings: Settings = toml::from_str(&input)
                 .with_context(|| format!("invalid config {}", path.display()))?;
-            let base = path.parent().context("invalid config path")?;
-            for dir in [
-                &mut settings.proxy.cache_dir,
-                &mut settings.proxy.coalesce_dir,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if dir.as_os_str().is_empty() {
-                    bail!("empty proxy storage directory");
+            if matches!(cli.command, Command::Serve { .. }) {
+                let base = path.parent().context("invalid config path")?;
+                for dir in [
+                    &mut settings.proxy.cache_dir,
+                    &mut settings.proxy.coalesce_dir,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if dir.as_os_str().is_empty() {
+                        bail!("empty proxy storage directory");
+                    }
+                    *dir = base.join(&*dir);
                 }
-                *dir = base.join(&*dir);
             }
             settings
         }
         None => Settings::default(),
     };
+    if let Command::Forward { options, .. } = &mut cli.command {
+        options.merge(settings.forward, cli.config.as_deref());
+    }
     let config = cli.engine_config(settings.download)?;
     let reporting = download::Reporting {
         progress_secs: cli.progress_secs,
@@ -288,7 +285,10 @@ async fn main() -> Result<()> {
     }
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let serving = matches!(cli.command, Command::Serve { .. } | Command::Forward { .. });
+    let serving = matches!(
+        cli.command,
+        Command::Serve { check: false, .. } | Command::Forward { check: false, .. }
+    );
     let termination = async {
         #[cfg(unix)]
         terminate.recv().await;
@@ -302,7 +302,11 @@ async fn main() -> Result<()> {
             stats_secs,
             ..
         } => stats_secs.or(settings.proxy.stats_secs),
-        Command::Forward { stats_secs, .. } => *stats_secs,
+        Command::Forward {
+            check: false,
+            options,
+            ..
+        } => options.stats_secs,
         _ => None,
     }
     .unwrap_or_default();
@@ -383,27 +387,8 @@ async fn execute(
             );
             download::bench(config, url, concurrency, reporting).await
         }
-        Command::Forward {
-            listen,
-            tls_origin,
-            tls_cert,
-            tls_key,
-            ..
-        } => {
-            let endpoint = match (tls_origin, tls_cert, tls_key) {
-                (Some(origin), Some(cert), Some(key)) => {
-                    Some(tls::Endpoint::load(origin, cert, key)?)
-                }
-                (None, None, None) => None,
-                _ => bail!("TLS origin, certificate and key must be provided together"),
-            };
-            forward::serve(
-                reporter.attach(Engine::new(config)?),
-                listen,
-                endpoint,
-                stop,
-            )
-            .await
+        Command::Forward { options, check, .. } => {
+            forward::serve(reporter.attach(Engine::new(config)?), options, check, stop).await
         }
         Command::Serve {
             listen,
