@@ -13,10 +13,14 @@ BINARY = Path("target/release/bkmsd").resolve()
 
 
 class Source(http.server.BaseHTTPRequestHandler):
+    @property
+    def payload(self):
+        return self.server.data
+
     def do_GET(self):
         if self.path != "/" + self.server.name:
             return self.send_error(404)
-        data = self.server.data
+        data = self.payload
         span = self.headers.get("Range")
         if self.headers.get("If-None-Match") == '"fixture-v1"':
             self.server.requests.append("304")

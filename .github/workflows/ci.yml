@@ -36,10 +36,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./tests/packaging_windows.ps1
-      - name: Check npm and pip cache reuse across proxy restarts
+      - name: Verify package downloads and CLI resume across proxy restarts
         if: matrix.os == 'ubuntu-24.04'
         run: |
           npm --version
           python3 -m pip --version
           timeout 60 python3 -B tests/npm_proxy.py
           timeout 60 python3 -B tests/pip_proxy.py
+          timeout 60 python3 -B tests/cli_resume_proxy.py
