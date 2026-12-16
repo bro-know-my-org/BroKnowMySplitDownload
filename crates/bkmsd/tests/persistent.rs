@@ -240,3 +240,55 @@ async fn weak_network_retries_are_shared_by_slow_and_normal_readers() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn oversized_scan_preserves_unaligned_tail_across_restart() {
+    timeout(Duration::from_secs(20), async {
+        let len = 2 * LEN + 73;
+        let origin = Origin::start(len, Fault::None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let expected = content(len);
+        let (mut proxy, addr) = serve_with_capacity(&origin, dir.path(), "1").await;
+        get(&addr, None, 0..len, &expected).await;
+        assert_fetches(&origin, 1, 0..len);
+        proxy.kill().await.unwrap();
+        origin.take_records();
+        let (mut proxy, addr) = serve_with_capacity(&origin, dir.path(), "1").await;
+        get(&addr, None, 0..len, &expected).await;
+        assert_fetches(&origin, 1, 0..len - LEN);
+        origin.take_records();
+        let range = "41-130";
+        for _ in 0..2 {
+            get(&addr, Some(range), 41..131, &expected).await;
+        }
+        assert_fetches(&origin, 2, 41..131);
+        proxy.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn older_warm_tail_survives_newer_prefix_eviction() {
+    timeout(Duration::from_secs(15), async {
+        let len = 2 * LEN;
+        let origin = Origin::start(len, Fault::None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let expected = content(len);
+        let (mut proxy, addr) = serve_with_capacity(&origin, dir.path(), "1").await;
+        for start in [LEN, 0] {
+            let end = start + LEN / 2;
+            let range = format!("{start}-{}", end - 1);
+            get(&addr, Some(&range), start..end, &expected).await;
+        }
+        get(&addr, None, 0..len, &expected).await;
+        proxy.kill().await.unwrap();
+        origin.take_records();
+        let (mut proxy, addr) = serve_with_capacity(&origin, dir.path(), "1").await;
+        get(&addr, None, 0..len, &expected).await;
+        assert_fetches(&origin, 1, 0..LEN);
+        proxy.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

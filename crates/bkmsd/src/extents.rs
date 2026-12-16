@@ -111,7 +111,7 @@ impl Store {
                 },
             );
         }
-        store.evict(0)?;
+        store.evict(0, None)?;
         Ok(store)
     }
 
@@ -149,11 +149,20 @@ impl Store {
         Ok(())
     }
 
-    fn evict(&mut self, incoming: u64) -> Result<()> {
+    fn evict(&mut self, incoming: u64, protected: Option<(&str, &Range<u64>)>) -> Result<()> {
         while self.used > self.limit - incoming
             || self.oldest.len() + usize::from(incoming > 0) > MAX_FILES
         {
-            let (key, start) = self.oldest.first_key_value().unwrap().1.clone();
+            // Prefer FIFO outside the current scan's tail. File count and
+            // byte limits remain hard bounds even when every entry is protected.
+            let victim = self.oldest.values().find(|(key, start)| {
+                protected.is_none_or(|(target, tail)| {
+                    key != target || !tail.contains(start) || self.index[key][start].end > tail.end
+                })
+            });
+            let (key, start) = victim
+                .unwrap_or_else(|| self.oldest.first_key_value().unwrap().1)
+                .clone();
             self.remove(&key, start)?;
         }
         Ok(())
@@ -212,7 +221,18 @@ impl Store {
         Ok(Err(gap))
     }
 
+    #[cfg(test)]
     pub fn insert(&mut self, key: &str, start: u64, data: Bytes) -> Result<()> {
+        self.insert_for_scan(key, start, data, None)
+    }
+
+    pub fn insert_for_scan(
+        &mut self,
+        key: &str,
+        start: u64,
+        data: Bytes,
+        tail: Option<Range<u64>>,
+    ) -> Result<()> {
         let len = data.len() as u64;
         if len == 0 || len > self.limit {
             return Ok(());
@@ -236,7 +256,7 @@ impl Store {
         let mut tmp = Builder::new().prefix(".pending-").tempfile_in(&self.dir)?;
         tmp.write_all(&data)?;
         tmp.as_file().sync_all()?;
-        self.evict(len)?;
+        self.evict(len, tail.as_ref().map(|span| (key, span)))?;
         tmp.persist(&path)?;
         self.track(key, start, Extent { end, id, path });
         #[cfg(unix)]

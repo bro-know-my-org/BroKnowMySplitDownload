@@ -75,7 +75,7 @@ async fn pressure() {
             .await
             .unwrap();
         let sent = traffic(1);
-        assert!(sent <= len);
+        assert_eq!(sent, if round == 0 { len - 16384 } else { 8 * LEN });
         eprintln!(
             "round={round} elapsed={:?} upstream={sent}",
             start.elapsed()

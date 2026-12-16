@@ -38,6 +38,11 @@ pub type SegmentFuture<'a, T> = futures_util::future::BoxFuture<'a, Result<T>>;
 /// Fetch a validated gap without recursively entering the cache. The boolean
 /// indicates whether every contributing response permits storage.
 pub trait SegmentSource: Sync {
+    /// Complete downstream request before segmentation, if available.
+    fn request_span(&self) -> Option<Range<u64>> {
+        None
+    }
+
     fn fetch_gap(&self, span: Range<u64>) -> SegmentFuture<'_, (Bytes, bool)>;
 }
 
@@ -53,6 +58,7 @@ pub trait SegmentCache: Send + Sync {
 }
 
 struct Plan {
+    request_span: Range<u64>,
     cache_key: Option<String>,
     engine: Engine,
     uri: Uri,
@@ -72,6 +78,10 @@ struct Segment {
 }
 
 impl SegmentSource for Plan {
+    fn request_span(&self) -> Option<Range<u64>> {
+        Some(self.request_span.clone())
+    }
+
     fn fetch_gap(&self, span: Range<u64>) -> SegmentFuture<'_, (Bytes, bool)> {
         Box::pin(self.network(span))
     }
@@ -258,6 +268,7 @@ impl Engine {
         headers.insert(IF_MATCH, snapshot.1.clone());
         let total = snapshot.0;
         let plan = Arc::new(Plan {
+            request_span: span.clone(),
             cache_key,
             engine: self.clone(),
             host: self.host_limit(&uri),
