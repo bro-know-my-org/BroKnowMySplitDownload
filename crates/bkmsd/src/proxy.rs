@@ -17,11 +17,6 @@ pub async fn serve(
     pool: Option<Pool>,
     stop: crate::lifecycle::Shutdown,
 ) -> Result<()> {
-    ensure!(
-        listen.ip().is_loopback(),
-        "proxy requires a loopback address"
-    );
-    validate_origin(&upstream)?;
     let listener = TcpListener::bind(listen).await?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
     run(engine, listener, upstream, pool, stop).await
@@ -59,6 +54,14 @@ async fn run(
     .await
 }
 
+pub fn validate(listen: SocketAddr, upstream: &Uri) -> Result<()> {
+    ensure!(
+        listen.ip().is_loopback(),
+        "proxy requires a loopback address"
+    );
+    validate_origin(upstream)
+}
+
 fn validate_origin(uri: &Uri) -> Result<()> {
     ensure!(
         matches!(uri.scheme_str(), Some("http" | "https"))
@@ -71,7 +74,7 @@ fn validate_origin(uri: &Uri) -> Result<()> {
     // http::Uri accepts some invalid ports as part of the authority.
     let authority = uri.authority().unwrap().as_str();
     ensure!(
-        authority == uri.host().unwrap() || uri.port_u16().is_some(),
+        authority == uri.host().unwrap() || uri.port_u16().is_some_and(|p| p != 0),
         "invalid upstream port"
     );
     Ok(())

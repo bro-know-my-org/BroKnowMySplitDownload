@@ -12,3 +12,9 @@ window_size = "16 MiB"
 [proxy]
 listen = "127.0.0.1:8080"
 upstream = "https://example.org"
+
+# Optional storage, relative to this config file. Choose at most one mode.
+# cache_dir = "cache/proxy"
+# cache_mib = 1024
+# coalesce_dir = "cache/inflight"
+# coalesce_mib = 1024

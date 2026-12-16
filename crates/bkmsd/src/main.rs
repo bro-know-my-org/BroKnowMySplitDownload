@@ -7,6 +7,7 @@ mod persistent;
 mod proxy;
 mod prune;
 mod resume;
+mod service;
 mod share;
 mod share_policy;
 mod tls;
@@ -112,18 +113,11 @@ enum Command {
     },
     /// Run a reverse proxy for a fixed upstream origin.
     Serve {
-        /// Persist verified anonymous ranges in a dedicated, exclusive directory.
-        #[arg(long, conflicts_with = "coalesce_dir")]
-        cache_dir: Option<PathBuf>,
-        /// Maximum stored payload in MiB. Oldest extents are removed first.
-        #[arg(long, default_value_t = 1024, requires = "cache_dir")]
-        cache_mib: u32,
-        /// Share active anonymous downloads via a private temporary directory.
+        /// Validate and print effective service settings without starting the proxy.
         #[arg(long)]
-        coalesce_dir: Option<PathBuf>,
-        /// Aggregate temporary payload budget in MiB.
-        #[arg(long, default_value_t = 1024, requires = "coalesce_dir")]
-        coalesce_mib: u32,
+        check: bool,
+        #[command(flatten)]
+        storage: service::Storage,
         /// Defaults to 127.0.0.1:8080.
         #[arg(long)]
         listen: Option<SocketAddr>,
@@ -158,6 +152,10 @@ struct DownloadSettings {
 struct ProxySettings {
     listen: Option<SocketAddr>,
     upstream: Option<String>,
+    cache_dir: Option<PathBuf>,
+    cache_mib: Option<u32>,
+    coalesce_dir: Option<PathBuf>,
+    coalesce_mib: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -249,7 +247,22 @@ async fn main() -> Result<()> {
         Some(path) => {
             let input = std::fs::read_to_string(path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
-            toml::from_str(&input).with_context(|| format!("invalid config {}", path.display()))?
+            let mut settings: Settings = toml::from_str(&input)
+                .with_context(|| format!("invalid config {}", path.display()))?;
+            let base = path.parent().context("invalid config path")?;
+            for dir in [
+                &mut settings.proxy.cache_dir,
+                &mut settings.proxy.coalesce_dir,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if dir.as_os_str().is_empty() {
+                    bail!("empty proxy storage directory");
+                }
+                *dir = base.join(&*dir);
+            }
+            settings
         }
         None => Settings::default(),
     };
@@ -359,12 +372,11 @@ async fn execute(
         Command::Serve {
             listen,
             upstream,
-            coalesce_dir,
-            coalesce_mib,
-            cache_dir,
-            cache_mib,
+            check,
+            storage,
             ..
         } => {
+            let storage = storage.resolve(&proxy, &config)?;
             let listen = listen
                 .or(proxy.listen)
                 .unwrap_or(([127, 0, 0, 1], 8080).into());
@@ -376,18 +388,19 @@ async fn execute(
                     .parse()
                     .context("invalid proxy.upstream")?,
             };
-            let pool = coalesce_dir
-                .map(|dir| share::Pool::new(dir, coalesce_mib))
-                .transpose()?;
-            let mut engine = Engine::new(config)?;
-            if let Some(dir) = cache_dir {
-                if !engine.config().accelerate {
-                    bail!("persistent proxy cache requires acceleration");
-                }
-                let store =
-                    persistent::Persistent::open(dir, cache_mib, engine.config().segment_size)?;
-                engine = engine.with_cache(std::sync::Arc::new(store));
+            proxy::validate(listen, &upstream)?;
+            let engine = Engine::new(config)?;
+            if check {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "listen": listen, "upstream": upstream.to_string(),
+                        "mode": storage.mode(), "budget_mib": storage.budget(),
+                    })
+                );
+                return Ok(());
             }
+            let (engine, pool) = storage.open(engine)?;
             proxy::serve(engine, listen, upstream, pool, stop).await
         }
     }
