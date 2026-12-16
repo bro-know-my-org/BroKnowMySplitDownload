@@ -2,6 +2,7 @@ mod cache;
 mod download;
 mod extents;
 mod forward;
+mod lifecycle;
 mod persistent;
 mod proxy;
 mod prune;
@@ -273,9 +274,12 @@ async fn main() -> Result<()> {
         #[cfg(not(unix))]
         std::future::pending::<()>().await;
     };
+    let (shutdown, stop) = tokio::sync::watch::channel(());
+    let task = execute(cli.command, config, settings.proxy, reporting, stop);
+    tokio::pin!(task);
     let reason = tokio::select! {
         _ = termination => "terminated",
-        result = execute(cli.command, config, settings.proxy, reporting) => return result,
+        result = &mut task => return result,
         signal = tokio::signal::ctrl_c() => {
             signal?;
             "interrupted"
@@ -284,7 +288,21 @@ async fn main() -> Result<()> {
     if !serving {
         bail!("{reason}");
     }
-    Ok(())
+    shutdown.send_replace(());
+    let drain = async {
+        task.await?;
+        // CONNECT upgrades outlive their HTTP connection task.
+        shutdown.closed().await;
+        Ok(())
+    };
+    tokio::select! {
+        result = drain => result,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+            eprintln!("Shutdown deadline reached, closing remaining connections");
+            Ok(())
+        }
+        signal = tokio::signal::ctrl_c() => { signal?; Ok(()) }
+    }
 }
 
 async fn execute(
@@ -292,6 +310,7 @@ async fn execute(
     config: Config,
     proxy: ProxySettings,
     reporting: download::Reporting,
+    stop: lifecycle::Shutdown,
 ) -> Result<()> {
     match command {
         Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib).await,
@@ -335,7 +354,7 @@ async fn execute(
                 (None, None, None) => None,
                 _ => bail!("TLS origin, certificate and key must be provided together"),
             };
-            forward::serve(Engine::new(config)?, listen, endpoint).await
+            forward::serve(Engine::new(config)?, listen, endpoint, stop).await
         }
         Command::Serve {
             listen,
@@ -369,7 +388,7 @@ async fn execute(
                     persistent::Persistent::open(dir, cache_mib, engine.config().segment_size)?;
                 engine = engine.with_cache(std::sync::Arc::new(store));
             }
-            proxy::serve(engine, listen, upstream, pool).await
+            proxy::serve(engine, listen, upstream, pool, stop).await
         }
     }
 }

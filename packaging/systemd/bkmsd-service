@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -eu
+
+unit=bkmsd.service
+usage() {
+    echo "用法: ${0##*/} {start|stop|restart|status|logs}" >&2
+    exit 2
+}
+
+[[ $# == 1 ]] || usage
+case "$1" in
+    start|stop|restart)
+        exec systemctl --user "$1" "$unit"
+        ;;
+    status)
+        state=$(systemctl --user show "$unit" --all \
+            --property=LoadState,ActiveState,SubState,MainPID,NRestarts,MemoryCurrent,ExecMainStartTimestamp)
+        printf '%s\n' "$state"
+        if ! grep -qx 'ActiveState=active' <<<"$state" ||
+           ! grep -qx 'SubState=running' <<<"$state"; then
+            exit 3
+        fi
+        ;;
+    logs)
+        exec journalctl --user --unit="$unit" --lines=100 --no-pager
+        ;;
+    *) usage ;;
+esac

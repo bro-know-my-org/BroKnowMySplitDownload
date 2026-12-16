@@ -8,13 +8,14 @@ use http::{Method, Request, Response, StatusCode, Uri, header};
 use http_body_util::{Either, Empty};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::net::TcpListener;
 
 pub async fn serve(
     engine: Engine,
     listen: SocketAddr,
     upstream: Uri,
     pool: Option<Pool>,
+    stop: crate::lifecycle::Shutdown,
 ) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
@@ -23,7 +24,7 @@ pub async fn serve(
     validate_origin(&upstream)?;
     let listener = TcpListener::bind(listen).await?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
-    run(engine, listener, upstream, pool).await
+    run(engine, listener, upstream, pool, stop).await
 }
 
 async fn run(
@@ -31,32 +32,31 @@ async fn run(
     listener: TcpListener,
     upstream: Uri,
     pool: Option<Pool>,
+    stop: crate::lifecycle::Shutdown,
 ) -> Result<()> {
-    // Dropping serve cancels active connections and their in-flight response bodies.
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (socket, _) = accepted?;
-                // Keep loopback queuing from masking a paused progressive reader.
-                // The OS may clamp this hint. Failure leaves its normal default.
-                if engine.config().progressive && engine.config().accelerate {
-                    let _ = socket2::SockRef::from(&socket).set_send_buffer_size(128 * 1024);
-                }
-                let pool = pool.clone();
-                let engine = engine.clone();
-                let upstream = upstream.clone();
-                connections.spawn(async move {
-                    let service = service_fn(|request| route(&engine, &upstream, request, pool.as_ref()));
-                    // A client disconnect or upstream body error ends just this connection.
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(socket), service)
-                        .await;
-                });
-            }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+    crate::lifecycle::accept(listener, stop, |socket, mut stop| {
+        // Keep loopback queuing from masking a paused progressive reader.
+        // The OS may clamp this hint. Failure leaves its normal default.
+        if engine.config().progressive && engine.config().accelerate {
+            let _ = socket2::SockRef::from(&socket).set_send_buffer_size(128 * 1024);
         }
-    }
+        let pool = pool.clone();
+        let engine = engine.clone();
+        let upstream = upstream.clone();
+        async move {
+            let service = service_fn(|request| route(&engine, &upstream, request, pool.as_ref()));
+            let conn = http1::Builder::new().serve_connection(TokioIo::new(socket), service);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = &mut conn => {}
+                _ = stop.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
+        }
+    })
+    .await
 }
 
 fn validate_origin(uri: &Uri) -> Result<()> {
@@ -215,11 +215,13 @@ mod tests {
         let upstream = format!("http://{}", origin.local_addr()?).parse()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(());
         let server = tokio::spawn(run(
             Engine::new(Default::default())?,
             listener,
             upstream,
             None,
+            stop,
         ));
         timeout(Duration::from_secs(5), async {
             let mut client = TcpStream::connect(addr).await?;

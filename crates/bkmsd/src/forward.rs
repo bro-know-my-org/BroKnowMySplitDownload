@@ -14,37 +14,44 @@ use hyper_util::rt::TokioIo;
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
-    task::JoinSet,
     time::timeout,
 };
 
 use crate::tls::Endpoint;
 
-pub async fn serve(engine: Engine, listen: SocketAddr, tls: Option<Endpoint>) -> Result<()> {
+pub async fn serve(
+    engine: Engine,
+    listen: SocketAddr,
+    tls: Option<Endpoint>,
+    stop: crate::lifecycle::Shutdown,
+) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
         "proxy requires a loopback address"
     );
     let listener = TcpListener::bind(listen).await?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (socket, _) = accepted?;
-                let engine = engine.clone();
-                let tls = tls.clone();
-                connections.spawn(async move {
-                    let service = service_fn(|request| handle(&engine, tls.as_ref(), request));
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(socket), service)
-                        .with_upgrades()
-                        .await;
-                });
+    crate::lifecycle::accept(listener, stop, |socket, mut stop| {
+        let engine = engine.clone();
+        let tls = tls.clone();
+        async move {
+            let upgrades = stop.clone();
+            let service =
+                service_fn(|request| handle(&engine, tls.as_ref(), request, upgrades.clone()));
+            let conn = http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service)
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = &mut conn => {}
+                _ = stop.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
             }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
-    }
+    })
+    .await
 }
 
 type Reply = Response<Either<Body, Empty<Bytes>>>;
@@ -78,6 +85,7 @@ async fn handle(
     engine: &Engine,
     tls: Option<&Endpoint>,
     mut req: Request<Incoming>,
+    stop: crate::lifecycle::Shutdown,
 ) -> Result<Reply, Infallible> {
     let bad = || Ok(empty(StatusCode::BAD_REQUEST));
     let Some(authority) = req.uri().authority().filter(|a| valid_host(a)) else {
@@ -115,7 +123,7 @@ async fn handle(
         let engine = engine.clone();
         tokio::spawn(async move {
             if let Ok(stream) = upgrade.await {
-                let _ = endpoint.serve(engine, stream).await;
+                let _ = endpoint.serve(engine, stream, stop).await;
             }
         });
     } else {
@@ -129,6 +137,7 @@ async fn handle(
         let upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
             if let Ok(stream) = upgrade.await {
+                let _active = stop;
                 let _ = copy_bidirectional(&mut TokioIo::new(stream), &mut upstream).await;
             }
         });

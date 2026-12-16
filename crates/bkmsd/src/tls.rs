@@ -56,7 +56,12 @@ impl Endpoint {
         self.origin.authority() == Some(target)
     }
 
-    pub async fn serve(&self, engine: Engine, stream: Upgraded) -> Result<()> {
+    pub async fn serve(
+        &self,
+        engine: Engine,
+        stream: Upgraded,
+        mut stop: crate::lifecycle::Shutdown,
+    ) -> Result<()> {
         let tls = tokio::time::timeout(
             Duration::from_secs(10),
             self.accept.accept(TokioIo::new(stream)),
@@ -77,9 +82,15 @@ impl Endpoint {
             let response = crate::proxy::handle(&engine, &self.origin, req).await?;
             Ok::<_, anyhow::Error>(response)
         });
-        http1::Builder::new()
-            .serve_connection(TokioIo::new(tls), service)
-            .await?;
+        let conn = http1::Builder::new().serve_connection(TokioIo::new(tls), service);
+        tokio::pin!(conn);
+        tokio::select! {
+            result = &mut conn => result?,
+            _ = stop.changed() => {
+                conn.as_mut().graceful_shutdown();
+                conn.await?;
+            }
+        }
         Ok(())
     }
 }
