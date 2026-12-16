@@ -53,39 +53,57 @@ try {
     $config = Join-Path $dir 'proxy test.toml'
     [IO.File]::WriteAllText($exe, '')
     [IO.File]::WriteAllText($config, '')
-    & $scriptPath install -Exe $exe -Config $config
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $name = "BKMSD-Serve-$sid"
-    $reg = $scheduler.Registration
-    Assert-Equal $reg[0] $name
-    Assert-Equal $reg[2] 2
-    Assert-Equal $reg[3] $sid
-    Assert-Equal $reg[4] $null
-    Assert-Equal $reg[5] 3
-    $definition = $reg[1]
-    Assert-Equal $definition.Principal.UserId $sid
-    Assert-Equal $definition.Principal.RunLevel 0
-    Assert-Equal $definition.Principal.LogonType 3
-    Assert-Equal $definition.Triggers.Item.UserId $sid
-    $action = $definition.Actions.Item
-    Assert-Equal $action.Path $exe
-    Assert-Equal $action.Arguments ('--config "{0}" serve' -f $config)
-    Assert-Equal $action.WorkingDirectory $dir
+    $serveMarker = "BKMSD fixed upstream proxy v1 ($sid)"
+    $forwardMarker = "BKMSD forward proxy v1 ($sid)"
+    foreach ($mode in 'serve', 'forward') {
+        $scheduler.Calls = @()
+        $scheduler.Registration = $null
+        $scheduler.Definition.RegistrationInfo.Clear()
+        $scheduler.Definition.Actions.Item.Clear()
+        $options = @{}
+        $name = "BKMSD-Serve-$sid"
+        $marker = $serveMarker
+        $otherMarker = $forwardMarker
+        if ($mode -eq 'forward') {
+            $options = @{ Forward = $true }
+            $name = "BKMSD-Forward-$sid"
+            $marker = $forwardMarker
+            $otherMarker = $serveMarker
+        }
+        & $scriptPath install @options -Exe $exe -Config $config
+        $reg = $scheduler.Registration
+        Assert-Equal $reg[0] $name
+        Assert-Equal $reg[2] 2
+        Assert-Equal $reg[3] $sid
+        Assert-Equal $reg[4] $null
+        Assert-Equal $reg[5] 3
+        $definition = $reg[1]
+        Assert-Equal $definition.RegistrationInfo.Description $marker
+        Assert-Equal $definition.Principal.UserId $sid
+        Assert-Equal $definition.Principal.RunLevel 0
+        Assert-Equal $definition.Principal.LogonType 3
+        Assert-Equal $definition.Triggers.Item.UserId $sid
+        $action = $definition.Actions.Item
+        Assert-Equal $action.Path $exe
+        Assert-Equal $action.Arguments ('--config "{0}" {1}' -f $config, $mode)
+        Assert-Equal $action.WorkingDirectory $dir
 
-    & $scriptPath start
-    $status = & $scriptPath status
-    Assert-Equal $status.Name $name
-    Assert-Equal $status.State 'Running'
-    & $scriptPath stop
-    & $scriptPath uninstall
-    $definition.RegistrationInfo.Description = "foreign task"
-    try {
-        & $scriptPath uninstall
-        throw "Unexpected uninstall success"
-    } catch {
-        if ($_.Exception.Message -notlike "Unexpected task owner marker*") { throw }
+        & $scriptPath start @options
+        $status = & $scriptPath status @options
+        Assert-Equal $status.Name $name
+        Assert-Equal $status.State 'Running'
+        & $scriptPath stop @options
+        & $scriptPath uninstall @options
+        $definition.RegistrationInfo.Description = $otherMarker
+        try {
+            & $scriptPath uninstall @options
+            throw "Unexpected uninstall success"
+        } catch {
+            if ($_.Exception.Message -notlike "Unexpected task owner marker*") { throw }
+        }
+        Assert-Equal ($scheduler.Calls -join ',') "run,stop 0,stop 0,delete $name 0"
     }
-    Assert-Equal ($scheduler.Calls -join ',') "run,stop 0,stop 0,delete $name 0"
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }

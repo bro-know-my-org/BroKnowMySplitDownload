@@ -5,7 +5,8 @@ param(
     [ValidateSet('install','start','status','stop','uninstall')]
     [string]$Command,
     [string]$Exe,
-    [string]$Config
+    [string]$Config,
+    [switch]$Forward
 )
 $ErrorActionPreference = 'Stop'
 
@@ -20,8 +21,15 @@ function Get-LocalFilePath([string]$Path) {
 }
 
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$name = "BKMSD-Serve-$sid"
-$marker = "BKMSD fixed upstream proxy v1 ($sid)"
+if ($Forward) {
+    $name = "BKMSD-Forward-$sid"
+    $marker = "BKMSD forward proxy v1 ($sid)"
+    $mode = 'forward'
+} else {
+    $name = "BKMSD-Serve-$sid"
+    $marker = "BKMSD fixed upstream proxy v1 ($sid)"
+    $mode = 'serve'
+}
 $service = New-Object -ComObject Schedule.Service
 $service.Connect()
 $root = $service.GetFolder('\')
@@ -45,7 +53,7 @@ if ($Command -eq 'install') {
     $trigger.UserId = $sid
     $action = $definition.Actions.Create(0) # TASK_ACTION_EXEC
     $action.Path = $binary
-    $action.Arguments = '--config "{0}" serve' -f $source
+    $action.Arguments = '--config "{0}" {1}' -f $source, $mode
     $action.WorkingDirectory = [IO.Path]::GetDirectoryName($source)
     # TASK_CREATE only. Registration fails atomically if the name already exists.
     $null = $root.RegisterTaskDefinition($name, $definition, 2, $sid, $null, 3)
