@@ -2,6 +2,16 @@ use http::{Method, Request, Response, StatusCode, header::*};
 use std::fmt::Write;
 
 pub fn key<B>(req: &Request<B>) -> Option<String> {
+    request_key(req, false)
+}
+
+// Only called after the engine selected identity and validated its range probe.
+// A live spool can also receive ordinary, unprobed responses, so stays stricter.
+pub fn persistent_key<B>(req: &Request<B>) -> Option<String> {
+    request_key(req, true)
+}
+
+fn request_key<B>(req: &Request<B>, probed: bool) -> Option<String> {
     if req.method() != Method::GET || req.uri().query().is_some() {
         return None;
     }
@@ -14,7 +24,9 @@ pub fn key<B>(req: &Request<B>) -> Option<String> {
             {
                 continue;
             }
-            "accept-encoding" if value.eq_ignore_ascii_case("identity") => {}
+            "accept-encoding" if probed || value.eq_ignore_ascii_case("identity") => {}
+            "npm-auth-type" if probed && matches!(value, "web" | "legacy") => {}
+            "npm-command" | "pacote-version" | "pacote-req-type" | "pacote-pkg-id" if probed => {}
             "host" | "accept" | "user-agent" => {}
             _ => return None,
         }
@@ -97,6 +109,43 @@ mod tests {
                 .insert(name, HeaderValue::from_static("identity"));
             assert_ne!(key(&r).unwrap(), base);
         }
+    }
+
+    #[test]
+    fn npm_representation_headers_are_scoped_to_validated_ranges() {
+        let mut req = Request::get("/package.tgz")
+            .header("npm-auth-type", "web")
+            .header("npm-command", "pack")
+            .header("pacote-version", "21.5.1")
+            .header("pacote-req-type", "tarball")
+            .header("pacote-pkg-id", "remote:fixture")
+            .header(ACCEPT_ENCODING, "gzip, deflate")
+            .body(())
+            .unwrap();
+        assert!(key(&req).is_none());
+        let base = persistent_key(&req).unwrap();
+        for name in req.headers().keys() {
+            let mut other = req.clone();
+            other.headers_mut().remove(name);
+            assert_ne!(persistent_key(&other).unwrap(), base);
+        }
+        for name in [
+            "authorization",
+            "cookie",
+            "npm-otp",
+            "npm-session",
+            "pacote-other",
+            "if-none-match",
+        ] {
+            let mut private = req.clone();
+            private
+                .headers_mut()
+                .insert(name, "secret".parse().unwrap());
+            assert!(persistent_key(&private).is_none());
+        }
+        req.headers_mut()
+            .insert("npm-auth-type", "unknown".parse().unwrap());
+        assert!(persistent_key(&req).is_none());
     }
 
     #[test]

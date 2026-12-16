@@ -76,7 +76,7 @@ impl SegmentCache for Persistent {
         let mut req = Request::get(uri).body(()).ok()?;
         *req.headers_mut() = request.clone();
         req.headers_mut().remove(RANGE);
-        let identity = share_policy::key(&req)?;
+        let identity = share_policy::persistent_key(&req)?;
         let hash = Sha256::new()
             .chain_update(identity.as_bytes())
             .chain_update([0])
