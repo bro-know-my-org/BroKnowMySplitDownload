@@ -14,6 +14,7 @@ pub(super) async fn read(
     buf: &mut Vec<u8>,
     target: usize,
     stats: &Stats,
+    traffic: Option<&Traffic>,
 ) -> Result<bool> {
     loop {
         let finalizing = buf.len() == target;
@@ -22,7 +23,7 @@ pub(super) async fn read(
             Ok(None) => return Ok(finalizing),
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
-                    stats.upstream_bytes.fetch_add(data.len() as u64, Relaxed);
+                    stats.record_bytes(data.len() as u64, traffic);
                     ensure!(data.len() <= target - buf.len(), "oversized segment");
                     buf.extend_from_slice(&data);
                 }
@@ -132,6 +133,9 @@ impl Plan {
                     .retries
                     .try_update(Relaxed, Relaxed, |n| (n < 16).then_some(n + 1))
                     .map_err(|_| anyhow::anyhow!("task retry budget exhausted"))?;
+                if let Some(t) = &self.engine.traffic {
+                    t.retries.fetch_add(1, Relaxed);
+                }
             }
             let response = match self.engine.request(&self.uri, headers, &self.stats).await {
                 Ok(response) => response,
@@ -155,6 +159,9 @@ impl Plan {
             };
             if matches!(response.status().as_u16(), 429 | 503) {
                 self.stats.rate_limits.fetch_add(1, Relaxed);
+                if let Some(t) = &self.engine.traffic {
+                    t.rate_limits.fetch_add(1, Relaxed);
+                }
                 let delay = match response.headers().get(RETRY_AFTER) {
                     None => 1,
                     Some(value) => value.to_str()?.parse::<u64>()?,
@@ -178,7 +185,15 @@ impl Plan {
             if let Some(cache) = &self.engine.cache {
                 storable &= cache.allows(response.headers());
             }
-            if read(response.into_body(), &mut data, len, &self.stats).await? {
+            if read(
+                response.into_body(),
+                &mut data,
+                len,
+                &self.stats,
+                self.engine.traffic.as_ref(),
+            )
+            .await?
+            {
                 return Ok((data.into(), storable));
             }
         }

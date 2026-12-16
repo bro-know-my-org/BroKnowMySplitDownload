@@ -83,6 +83,13 @@ pub struct Stats {
 type SocketPair = (std::net::SocketAddr, std::net::SocketAddr);
 
 impl Stats {
+    fn record_bytes(&self, bytes: u64, traffic: Option<&Traffic>) {
+        self.upstream_bytes.fetch_add(bytes, Relaxed);
+        if let Some(t) = traffic {
+            t.upstream_bytes.fetch_add(bytes, Relaxed);
+        }
+    }
+
     fn observe_connection(&self, info: &HttpInfo) {
         // Bound metadata independently of object size even on Connection: close.
         let mut sockets = self.sockets.lock().unwrap();
@@ -97,8 +104,25 @@ impl Stats {
     }
 }
 
+/// Live totals shared by all engines configured with clones of this handle.
+/// Each field is sampled independently during serialization.
+#[derive(Clone, Default, Debug, serde::Serialize)]
+pub struct Traffic {
+    /// Response data frames read, including probes and incomplete transfers.
+    pub upstream_bytes: Arc<AtomicU64>,
+    /// Subset from successfully completed one-byte 206 probes.
+    pub probe_bytes: Arc<AtomicU64>,
+    /// Upstream send attempts, including probes, retries and failures.
+    pub requests: Arc<AtomicU64>,
+    /// Segment retries admitted by the per-transfer retry budget.
+    pub retries: Arc<AtomicU64>,
+    /// Segment responses with HTTP 429 or 503.
+    pub rate_limits: Arc<AtomicU64>,
+}
+
 #[derive(Clone)]
 pub struct Engine {
+    traffic: Option<Traffic>,
     cache: Option<Arc<dyn SegmentCache>>,
     config: Config,
     client: Http,
@@ -136,6 +160,12 @@ fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
 }
 impl Engine {
+    /// Share live counters across transfers without changing per-request stats.
+    pub fn with_traffic(mut self, traffic: Traffic) -> Self {
+        self.traffic = Some(traffic);
+        self
+    }
+
     /// Install a representation-aware cache only on the intended proxy engine.
     pub fn with_cache(mut self, cache: Arc<dyn SegmentCache>) -> Self {
         self.cache = Some(cache);
@@ -168,6 +198,7 @@ impl Engine {
             .pool_max_idle_per_host(8)
             .build(connector);
         Ok(Self {
+            traffic: None,
             cache: None,
             config,
             client,
@@ -189,6 +220,9 @@ impl Engine {
     }
     async fn send(&self, request: Request<Body>, stats: &Stats) -> Result<Response<Incoming>> {
         stats.requests.fetch_add(1, Relaxed);
+        if let Some(t) = &self.traffic {
+            t.requests.fetch_add(1, Relaxed);
+        }
         let mut response = timeout(Duration::from_secs(30), self.client.request(request)).await??;
         if let Some(info) = response.extensions().get::<HttpInfo>() {
             stats.observe_connection(info);
@@ -219,7 +253,7 @@ impl Engine {
         let response = self
             .send(req.map(|b| b.map_err(Into::into).boxed_unsync()), &stats)
             .await?;
-        Ok(plain(response, stats))
+        Ok(plain(response, stats, self.traffic.clone()))
     }
     pub async fn get(&self, uri: Uri, headers: HeaderMap) -> Result<Response<Body>> {
         self.get_tracked(uri, headers, Stats::default()).await
@@ -265,10 +299,13 @@ impl Engine {
                 if let Some(size) = range::payload_size(&parts.headers, 0..1) {
                     let mut byte = Vec::new();
                     ensure!(
-                        transfer::read(body, &mut byte, 1, &stats).await?,
+                        transfer::read(body, &mut byte, 1, &stats, self.traffic.as_ref()).await?,
                         "short probe"
                     );
                     stats.probe_bytes.store(1, Relaxed);
+                    if let Some(t) = &self.traffic {
+                        t.probe_bytes.fetch_add(1, Relaxed);
+                    }
                     if let Some(tag) = range::strong_etag(&parts.headers) {
                         stats.decision = "below_threshold_or_unsatisfiable";
                         if let Some(p) = prefix
@@ -308,22 +345,26 @@ impl Engine {
                 && !(response.status() == 200 && headers.contains_key(RANGE))
             {
                 stats.decision = "probe_reused";
-                return Ok(plain(response, stats));
+                return Ok(plain(response, stats, self.traffic.clone()));
             }
         }
         let response = self.request(&uri, headers, &stats).await?;
-        Ok(plain(response, stats))
+        Ok(plain(response, stats, self.traffic.clone()))
     }
 }
 
-fn plain(mut response: Response<Incoming>, stats: Stats) -> Response<Body> {
+fn plain(
+    mut response: Response<Incoming>,
+    stats: Stats,
+    traffic: Option<Traffic>,
+) -> Response<Body> {
     response.extensions_mut().insert(stats.clone());
     response.map(|mut incoming| {
         let stream = async_stream::try_stream! {
             while let Some(frame) = timeout(Duration::from_secs(30), incoming.frame()).await? {
                 let frame = frame?;
                 if let Some(data) = frame.data_ref() {
-                    stats.upstream_bytes.fetch_add(data.len() as u64, Relaxed);
+                    stats.record_bytes(data.len() as u64, traffic.as_ref());
                 }
                 yield frame;
             }
