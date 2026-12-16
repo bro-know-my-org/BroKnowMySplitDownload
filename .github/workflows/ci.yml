@@ -44,3 +44,6 @@ jobs:
           timeout 60 python3 -B tests/npm_proxy.py
           timeout 60 python3 -B tests/pip_proxy.py
           timeout 60 python3 -B tests/cli_resume_proxy.py
+      - name: Smoke test idle heap samples
+        if: matrix.os == 'ubuntu-24.04'
+        run: BKMSD_ROUNDS=2 cargo test --release --locked -p bkmsd --features heap-profile --test persistent pressure -- --ignored --nocapture

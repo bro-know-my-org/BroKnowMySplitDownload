@@ -23,6 +23,10 @@ async fn serve(origin: &Origin, dir: &Path) -> (Child, String) {
 }
 
 async fn serve_with_capacity(origin: &Origin, dir: &Path, mib: &str) -> (Child, String) {
+    start_proxy(origin, dir, mib, &[]).await
+}
+
+async fn start_proxy(origin: &Origin, dir: &Path, mib: &str, extra: &[&str]) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_bkmsd"))
         .kill_on_drop(true)
         .args([
@@ -42,6 +46,7 @@ async fn serve_with_capacity(origin: &Origin, dir: &Path, mib: &str) -> (Child, 
             "--upstream",
             origin.url.strip_suffix("/object").unwrap(),
         ])
+        .args(extra)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

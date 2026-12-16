@@ -43,7 +43,23 @@ async fn pressure() {
     let expected = content(len);
     let origin = Origin::start(len, Fault::None).await;
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(not(feature = "heap-profile"))]
     let (mut proxy, addr) = serve(&origin, dir.path()).await;
+    #[cfg(feature = "heap-profile")]
+    let (mut proxy, addr) = start_proxy(&origin, dir.path(), "8", &["--stats-secs", "1"]).await;
+    #[cfg(feature = "heap-profile")]
+    let mut samples = {
+        let mut lines = BufReader::new(proxy.stderr.take().unwrap()).lines();
+        let (tx, rx) = tokio::sync::watch::channel(String::new());
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    };
     let traffic = |requests: usize| {
         let batch = origin.take_records();
         assert_eq!(
@@ -94,6 +110,21 @@ async fn pressure() {
         assert_eq!(traffic(128), 0);
         let delta = sample(&proxy, dir.path(), "hot tail") - read;
         eprintln!("2048 B delivered, process rchar delta={delta}");
+        #[cfg(feature = "heap-profile")]
+        if round == 0 || (round + 1) % 100 == 0 || round + 1 == rounds {
+            // Allow response tasks to retire, then wait for a fresh idle sample.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            samples.mark_unchanged();
+            timeout(Duration::from_secs(4), samples.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let stats: serde_json::Value = serde_json::from_str(&samples.borrow()).unwrap();
+            let live = stats["live_heap_bytes"].as_u64().unwrap();
+            let count = stats["live_allocations"].as_u64().unwrap();
+            eprintln!("idle round={round} live_heap_bytes={live} live_allocations={count}");
+            sample(&proxy, dir.path(), "idle");
+        }
     }
     proxy.kill().await.unwrap();
 }

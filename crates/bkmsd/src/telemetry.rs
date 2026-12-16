@@ -38,10 +38,25 @@ impl Reporter {
 
     pub fn emit(&self, phase: &str) {
         if let Some(counters) = &self.0 {
+            #[cfg(feature = "heap-profile")]
+            let heap = ALLOCATOR.stats();
             let mut record = serde_json::json!(counters);
+            #[cfg(feature = "heap-profile")]
+            {
+                record["live_heap_bytes"] = heap
+                    .bytes_allocated
+                    .saturating_sub(heap.bytes_deallocated)
+                    .into();
+                record["live_allocations"] =
+                    heap.allocations.saturating_sub(heap.deallocations).into();
+            }
             record["event"] = "proxy_stats".into();
             record["phase"] = phase.into();
             eprintln!("{record}");
         }
     }
 }
+
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
