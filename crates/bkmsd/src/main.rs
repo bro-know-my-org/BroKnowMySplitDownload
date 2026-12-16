@@ -2,6 +2,7 @@ mod cache;
 mod download;
 mod forward;
 mod proxy;
+mod prune;
 mod share;
 mod share_policy;
 mod tls;
@@ -54,6 +55,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Evict oldest inactive entries in a dedicated BKMSD cache directory.
+    CachePrune {
+        #[arg(long)]
+        cache_dir: PathBuf,
+        #[arg(long)]
+        max_mib: u64,
+    },
     /// Save a file without overwriting an existing destination.
     Download {
         url: String,
@@ -200,7 +208,7 @@ impl Cli {
             Command::Download { concurrency, .. }
             | Command::Forward { concurrency, .. }
             | Command::Serve { concurrency, .. } => *concurrency,
-            Command::Bench { .. } => None,
+            Command::Bench { .. } | Command::CachePrune { .. } => None,
         };
         config.concurrency = concurrency
             .or(settings.concurrency)
@@ -237,8 +245,10 @@ async fn main() -> Result<()> {
         progress_secs: cli.progress_secs,
         timeout_secs: cli.timeout_secs,
     };
-    if matches!(cli.command, Command::Serve { .. } | Command::Forward { .. })
-        && (cli.progress_secs != 0 || cli.timeout_secs != 0)
+    if !matches!(
+        cli.command,
+        Command::Download { .. } | Command::Bench { .. }
+    ) && (cli.progress_secs != 0 || cli.timeout_secs != 0)
     {
         bail!("--progress-secs and --timeout-secs apply to download and bench only");
     }
@@ -264,6 +274,7 @@ async fn execute(
     reporting: download::Reporting,
 ) -> Result<()> {
     match command {
+        Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib).await,
         Command::Download {
             url,
             output,
