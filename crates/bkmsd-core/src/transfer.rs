@@ -33,7 +33,27 @@ pub(super) async fn read(
     }
 }
 
+pub type SegmentFuture<'a, T> = futures_util::future::BoxFuture<'a, Result<T>>;
+
+/// Fetch a validated gap without recursively entering the cache. The boolean
+/// indicates whether every contributing response permits storage.
+pub trait SegmentSource: Sync {
+    fn fetch_gap(&self, span: Range<u64>) -> SegmentFuture<'_, (Bytes, bool)>;
+}
+
+pub trait SegmentCache: Send + Sync {
+    fn key(&self, uri: &Uri, request: &HeaderMap, probe: &HeaderMap, total: u64) -> Option<String>;
+    fn allows(&self, response: &HeaderMap) -> bool;
+    fn read<'a>(
+        &'a self,
+        key: &'a str,
+        span: Range<u64>,
+        source: &'a dyn SegmentSource,
+    ) -> SegmentFuture<'a, Bytes>;
+}
+
 struct Plan {
+    cache_key: Option<String>,
     engine: Engine,
     uri: Uri,
     headers: HeaderMap,
@@ -51,12 +71,32 @@ struct Segment {
     _credit: OwnedSemaphorePermit,
 }
 
+impl SegmentSource for Plan {
+    fn fetch_gap(&self, span: Range<u64>) -> SegmentFuture<'_, (Bytes, bool)> {
+        Box::pin(self.network(span))
+    }
+}
+
 impl Plan {
     async fn fetch(
         self: Arc<Self>,
         span: Range<u64>,
         permit: OwnedSemaphorePermit,
     ) -> Result<Segment> {
+        let len = span.end - span.start;
+        let bytes = match (&self.engine.cache, &self.cache_key) {
+            (Some(cache), Some(key)) => cache.read(key, span, self.as_ref()).await?,
+            _ => self.network(span).await?.0,
+        };
+        ensure!(bytes.len() as u64 == len, "invalid cached segment length");
+        Ok(Segment {
+            bytes,
+            _credit: permit,
+        })
+    }
+
+    async fn network(&self, span: Range<u64>) -> Result<(Bytes, bool)> {
+        let mut storable = true;
         let len = (span.end - span.start) as usize;
         let mut data = Vec::with_capacity(len);
         for attempt in 0..3 {
@@ -125,11 +165,11 @@ impl Plan {
                     == Some(&self.snapshot),
                 "invalid segment metadata or changed representation"
             );
+            if let Some(cache) = &self.engine.cache {
+                storable &= cache.allows(response.headers());
+            }
             if read(response.into_body(), &mut data, len, &self.stats).await? {
-                return Ok(Segment {
-                    bytes: data.into(),
-                    _credit: permit,
-                });
+                return Ok((data.into(), storable));
             }
         }
         bail!("segment retry limit reached")
@@ -161,7 +201,12 @@ impl Plan {
                     } else {
                         cfg.segment_size
                     };
-                    let end = span.end.min(span.start.saturating_add(size as u64));
+                    let mut end = span.end.min(span.start.saturating_add(size as u64));
+                    if self.cache_key.is_some() {
+                        // All requests for the same byte must use the same reservation.
+                        let block = cfg.segment_size as u64;
+                        end = end.min(span.start.saturating_add(block - span.start % block));
+                    }
                     let len = (end - span.start) as u32;
                     let memory = self.engine.memory.clone();
                     // Never block the consumer of the head on later reservations.
@@ -204,11 +249,16 @@ impl Engine {
         snapshot: (u64, HeaderValue),
         stats: Stats,
     ) -> Result<Response<Body>> {
+        let cache_key = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.key(&uri, &headers, &meta, snapshot.0));
         let partial = headers.contains_key(RANGE);
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         headers.insert(IF_MATCH, snapshot.1.clone());
         let total = snapshot.0;
         let plan = Arc::new(Plan {
+            cache_key,
             engine: self.clone(),
             host: self.host_limit(&uri),
             resume_at: std::sync::Mutex::new(Instant::now()),

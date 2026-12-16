@@ -2,6 +2,7 @@
 mod adaptive;
 mod range;
 mod transfer;
+pub use transfer::{SegmentCache, SegmentFuture, SegmentSource};
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -98,6 +99,7 @@ impl Stats {
 
 #[derive(Clone)]
 pub struct Engine {
+    cache: Option<Arc<dyn SegmentCache>>,
     config: Config,
     client: Http,
     memory: Arc<Semaphore>,
@@ -134,6 +136,12 @@ fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
 }
 impl Engine {
+    /// Install a representation-aware cache only on the intended proxy engine.
+    pub fn with_cache(mut self, cache: Arc<dyn SegmentCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -160,6 +168,7 @@ impl Engine {
             .pool_max_idle_per_host(8)
             .build(connector);
         Ok(Self {
+            cache: None,
             config,
             client,
             memory: Arc::new(Semaphore::new(128 * MIB)),
@@ -282,7 +291,11 @@ impl Engine {
                                 .await;
                         }
                         if let Some(span) = range::resolve(&headers, size)
-                            && span.end - span.start >= self.config.threshold
+                            && (span.end - span.start >= self.config.threshold
+                                || (size >= self.config.threshold
+                                    && self.cache.as_ref().is_some_and(|c| {
+                                        c.key(&uri, &headers, &parts.headers, size).is_some()
+                                    })))
                         {
                             stats.decision = "parallel";
                             return self
