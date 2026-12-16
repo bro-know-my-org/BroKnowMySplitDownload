@@ -1,3 +1,4 @@
+use crate::resume::Checkpoint;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -94,14 +95,21 @@ impl Drop for Monitor<'_> {
     }
 }
 
-async fn fetch(engine: &Engine, mut url: Url, monitor: &Monitor<'_>) -> Result<Response<Body>> {
+async fn fetch(
+    engine: &Engine,
+    mut url: Url,
+    monitor: &Monitor<'_>,
+    checkpoint: Option<&Checkpoint>,
+) -> Result<(Url, Response<Body>)> {
     for count in 0..=MAX_REDIRECTS {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT_ENCODING, "identity".parse()?);
         let stats = Stats::default();
         *monitor.stats.lock().unwrap() = stats.clone();
+        let prefix = checkpoint.and_then(|s| s.prefix(&url));
+        let requested = prefix.is_some();
         let response = engine
-            .get_tracked(url.as_str().parse()?, headers, stats)
+            .get_resuming(url.as_str().parse()?, headers, stats, prefix)
             .await?;
         if let Some(stats) = response.extensions().get::<Stats>() {
             *monitor.stats.lock().unwrap() = stats.clone();
@@ -110,11 +118,17 @@ async fn fetch(engine: &Engine, mut url: Url, monitor: &Monitor<'_>) -> Result<R
             301 | 302 | 303 | 307 | 308 => url = redirect(&url, response.headers(), count)?,
             _ => {
                 ensure!(
-                    response.status() == StatusCode::OK,
+                    response.status() == StatusCode::OK
+                        || (requested
+                            && response.status() == 206
+                            && response
+                                .extensions()
+                                .get::<Stats>()
+                                .is_some_and(|s| s.decision == "parallel")),
                     "expected HTTP 200, got {}",
                     response.status()
                 );
-                return Ok(response);
+                return Ok((url, response));
             }
         }
     }
@@ -130,6 +144,7 @@ async fn transfer(
     engine: &Engine,
     url: Url,
     writer: impl AsyncWrite + Unpin,
+    checkpoint: Option<Checkpoint>,
     reporting: Reporting,
     finish: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Value> {
@@ -141,7 +156,7 @@ async fn transfer(
         active: true,
     };
     let result = {
-        let task = stream(engine, url, writer, &monitor);
+        let task = stream(engine, url, writer, checkpoint, &monitor);
         let deadline = tokio::time::sleep(Duration::from_secs(reporting.timeout_secs));
         tokio::pin!(task, deadline);
         loop {
@@ -171,10 +186,15 @@ async fn stream(
     engine: &Engine,
     url: Url,
     mut writer: impl AsyncWrite + Unpin,
+    mut checkpoint: Option<Checkpoint>,
     monitor: &Monitor<'_>,
 ) -> Result<Transfer> {
     let start = monitor.start;
-    let response = fetch(engine, url, monitor).await?;
+    let (url, response) = fetch(engine, url, monitor, checkpoint.as_ref()).await?;
+    let (resumed, mut hasher) = match &mut checkpoint {
+        Some(state) => state.begin(&url, &response)?,
+        None => (0, Sha256::new()),
+    };
     let stats = response.extensions().get::<Stats>().cloned();
     let length = response
         .headers()
@@ -182,7 +202,6 @@ async fn stream(
         .map(|v| v.to_str()?.parse::<u64>().context("invalid Content-Length"))
         .transpose()?;
     let mut body = response.into_body();
-    let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     let mut first_byte = None;
     while let Some(frame) = body.frame().await {
@@ -198,9 +217,13 @@ async fn stream(
             length.is_none_or(|len| bytes <= len),
             "body exceeds Content-Length"
         );
-        writer.write_all(&data).await?;
-        monitor.bytes.store(bytes, Relaxed);
         hasher.update(&data);
+        if let Some(state) = checkpoint.take() {
+            checkpoint = Some(state.append(data, resumed + bytes, hasher.clone()).await?);
+        } else {
+            writer.write_all(&data).await?;
+        }
+        monitor.bytes.store(bytes, Relaxed);
     }
     ensure!(length.is_none_or(|len| bytes == len), "incomplete body");
     writer.flush().await?;
@@ -209,8 +232,10 @@ async fn stream(
     let report = json!({
         "adaptive": engine.config().adaptive && stats.as_ref().is_some_and(|s| s.decision == "parallel"),
         "progressive": engine.config().progressive && stats.as_ref().is_some_and(|s| s.decision == "parallel"),
-        "amplification": stats.as_ref().filter(|_| bytes > 0).map(|s| s.upstream_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / bytes as f64),
-        "bytes": bytes,
+        "amplification": stats.as_ref().filter(|_| bytes + resumed > 0).map(|s| s.upstream_bytes.load(Relaxed) as f64 / (bytes + resumed) as f64),
+        "bytes": resumed + bytes,
+        "resumed_bytes": resumed,
+        "transferred_bytes": bytes,
         "sha256": digest,
         "elapsed_ms": elapsed * 1000.0,
         "first_byte_ms": first_byte,
@@ -244,6 +269,7 @@ pub async fn download(
     output: Option<PathBuf>,
     sha256: Option<String>,
     cache_dir: Option<PathBuf>,
+    resume: bool,
     reporting: Reporting,
 ) -> Result<()> {
     let url = validate_url(Url::parse(&url)?)?;
@@ -270,6 +296,25 @@ pub async fn download(
             println!("{result}");
             return Ok(());
         }
+        if resume {
+            let checkpoint = Checkpoint::load(&entry).await?;
+            let mut report = transfer(
+                &engine,
+                url,
+                tokio::io::sink(),
+                Some(checkpoint),
+                reporting,
+                |actual| crate::resume::finish(&entry, digest, actual),
+            )
+            .await?;
+            ensure!(
+                entry.restore(&output).await?,
+                "cached file failed verification"
+            );
+            report["cache"] = json!("stored");
+            println!("{report}");
+            return Ok(());
+        }
         Some(entry)
     } else {
         None
@@ -280,7 +325,7 @@ pub async fn download(
         .unwrap_or(Path::new("."));
     let (file, temp) = NamedTempFile::new_in(dir)?.into_parts();
     let writer = BufWriter::new(tokio::fs::File::from_std(file));
-    let mut report = transfer(&engine, url, writer, reporting, |digest| {
+    let mut report = transfer(&engine, url, writer, None, reporting, |digest| {
         publish(temp, &output, sha256.as_deref(), digest)
     })
     .await?;
@@ -317,6 +362,7 @@ pub async fn bench(
             &engine,
             url.clone(),
             tokio::io::sink(),
+            None,
             reporting,
             |digest| {
                 ensure!(

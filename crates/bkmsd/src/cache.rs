@@ -12,10 +12,10 @@ use tempfile::NamedTempFile;
 use tokio::{task::spawn_blocking, time::sleep};
 
 pub struct Entry {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     digest: String,
     // Detached blocking copies must retain the lock even if their caller is cancelled.
-    lock: Arc<File>,
+    pub(crate) lock: Arc<File>,
 }
 
 pub async fn acquire(dir: &Path, digest: &str) -> Result<Entry> {

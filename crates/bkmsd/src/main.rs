@@ -3,6 +3,7 @@ mod download;
 mod forward;
 mod proxy;
 mod prune;
+mod resume;
 mod share;
 mod share_policy;
 mod tls;
@@ -72,6 +73,9 @@ enum Command {
         /// Reuse verified files by SHA-256, including across processes.
         #[arg(long, requires = "sha256")]
         cache_dir: Option<PathBuf>,
+        /// Persist verified prefixes for accelerated downloads and resume after interruption.
+        #[arg(long, requires = "cache_dir")]
+        resume: bool,
         #[arg(short, long)]
         concurrency: Option<usize>,
     },
@@ -280,6 +284,7 @@ async fn execute(
             output,
             sha256,
             cache_dir,
+            resume,
             ..
         } => {
             download::download(
@@ -288,6 +293,7 @@ async fn execute(
                 output,
                 sha256,
                 cache_dir,
+                resume,
                 reporting,
             )
             .await

@@ -24,6 +24,13 @@ use std::{
 use tokio::{sync::Semaphore, time::timeout};
 
 pub type Body = UnsyncBoxBody<Bytes, anyhow::Error>;
+/// A locally verified prefix of this exact URI and identity representation.
+pub struct Prefix {
+    pub bytes: u64,
+    pub total: u64,
+    pub etag: HeaderValue,
+}
+
 type Http = Client<HttpsConnector<HttpConnector>, Body>;
 const MIB: usize = 1 << 20;
 
@@ -214,9 +221,25 @@ impl Engine {
     pub async fn get_tracked(
         &self,
         uri: Uri,
+        headers: HeaderMap,
+        stats: Stats,
+    ) -> Result<Response<Body>> {
+        self.get_resuming(uri, headers, stats, None).await
+    }
+
+    /// Only a matching probe may turn a full GET into a suffix 206.
+    /// Otherwise the caller receives the ordinary full response.
+    pub async fn get_resuming(
+        &self,
+        uri: Uri,
         mut headers: HeaderMap,
         mut stats: Stats,
+        prefix: Option<Prefix>,
     ) -> Result<Response<Body>> {
+        ensure!(
+            prefix.is_none() || !headers.contains_key(RANGE),
+            "resume requires a full GET"
+        );
         strip(&mut headers);
         headers.remove(HOST);
         stats.decision = "passthrough";
@@ -239,6 +262,25 @@ impl Engine {
                     stats.probe_bytes.store(1, Relaxed);
                     if let Some(tag) = range::strong_etag(&parts.headers) {
                         stats.decision = "below_threshold_or_unsatisfiable";
+                        if let Some(p) = prefix
+                            && p.total == size
+                            && p.etag == tag
+                            && p.bytes > 0
+                            && p.bytes < size
+                        {
+                            headers.insert(RANGE, format!("bytes={}-", p.bytes).parse()?);
+                            stats.decision = "parallel";
+                            return self
+                                .parallel(
+                                    uri,
+                                    headers,
+                                    parts.headers,
+                                    p.bytes..size,
+                                    (size, tag),
+                                    stats,
+                                )
+                                .await;
+                        }
                         if let Some(span) = range::resolve(&headers, size)
                             && span.end - span.start >= self.config.threshold
                         {
