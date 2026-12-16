@@ -28,6 +28,8 @@ pub struct Store {
     used: u64,
     limit: u64,
     next: u64,
+    // Only partial reads reuse the last verified extent. IDs are unique within this store.
+    last_partial: Option<(u64, Box<[u8]>)>,
 }
 
 fn hex(s: &str) -> bool {
@@ -60,6 +62,7 @@ impl Store {
             used: 0,
             limit,
             next: 0,
+            last_partial: None,
         };
         for entry in fs::read_dir(&store.dir)? {
             let entry = entry?;
@@ -132,6 +135,13 @@ impl Store {
         }
         self.used -= extent.end - start;
         self.oldest.remove(&extent.id);
+        if self
+            .last_partial
+            .as_ref()
+            .is_some_and(|(id, _)| *id == extent.id)
+        {
+            self.last_partial = None;
+        }
         map.remove(&start);
         if map.is_empty() {
             self.index.remove(key);
@@ -163,6 +173,15 @@ impl Store {
         if let Some((&start, extent)) = map.range(..=span.start).next_back()
             && extent.end > span.start
         {
+            let from = (span.start - start) as usize;
+            let to = (span.end.min(extent.end) - start) as usize;
+            let partial = from != 0 || span.end < extent.end;
+            if partial
+                && let Some((id, data)) = &self.last_partial
+                && *id == extent.id
+            {
+                return Ok(Ok(Bytes::copy_from_slice(&data[from..to])));
+            }
             let read = || -> std::io::Result<_> {
                 let mut data = Vec::with_capacity((extent.end - start) as usize);
                 File::open(&extent.path)?
@@ -176,14 +195,15 @@ impl Store {
                         && extent.path.extension().unwrap()
                             == checksum(key, start, &data).as_str() =>
                 {
-                    let from = (span.start - start) as usize;
-                    let to = (span.end.min(extent.end) - start) as usize;
-                    // A tiny response must not retain an entire cached extent.
-                    return Ok(Ok(if from == 0 && to == data.len() {
-                        data.into()
-                    } else {
-                        Bytes::copy_from_slice(&data[from..to])
-                    }));
+                    if !partial {
+                        return Ok(Ok(data.into()));
+                    }
+                    // Downstream readers must not pin a whole extent for a tiny response.
+                    let slice = Bytes::copy_from_slice(&data[from..to]);
+                    if data.len() <= 1 << 20 {
+                        self.last_partial = Some((extent.id, data.into_boxed_slice()));
+                    }
+                    return Ok(Ok(slice));
                 }
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
                 _ => self.remove(key, start)?,
@@ -244,6 +264,24 @@ mod tests {
         assert_eq!(store.lookup(KEY, 3..10)?, Ok("bc".into()));
         assert_eq!(store.lookup(KEY, 5..12)?, Err(8));
         assert_eq!(store.lookup(KEY, 8..9)?, Ok("x".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_reads_reuse_verified_bytes_until_invalidation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().into(), 3)?;
+        store.insert(KEY, 2, "abc".into())?;
+        assert_eq!(store.lookup(KEY, 2..3)?, Ok("a".into()));
+        fs::write(&store.index[KEY][&2].path, "XXX")?;
+        assert_eq!(store.lookup(KEY, 3..5)?, Ok("bc".into()));
+        assert_eq!(store.lookup(KEY, 2..5)?, Err(5));
+        assert!(store.last_partial.is_none());
+        store.insert(KEY, 2, "xyz".into())?;
+        assert_eq!(store.lookup(KEY, 3..4)?, Ok("y".into()));
+        store.insert(KEY, 5, "abc".into())?;
+        assert!(store.last_partial.is_none());
+        assert_eq!(store.lookup(KEY, 3..4)?, Err(4));
         Ok(())
     }
 
