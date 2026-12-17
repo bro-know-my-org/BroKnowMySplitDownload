@@ -26,7 +26,7 @@ class Source(http.server.BaseHTTPRequestHandler):
 
 
 def run(directory):
-    binary = Path("target/release/bkmsd").resolve()
+    binary = Path(os.environ.get("BKMSD_BINARY", "target/release/bkmsd")).resolve()
     for name in ("proxy", "origin"):
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",

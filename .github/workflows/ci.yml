@@ -3,31 +3,58 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: matrix
+        run: |
+          python3 tests/verify_binary.py
+          python3 tests/release_set.py
+          echo "include=$(jq -c . packaging/targets.json)" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/[vV]* ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+
   test:
+    needs: targets
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, macos-15-intel]
+        include: ${{ fromJSON(needs.targets.outputs.include) }}
+    name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      BKMSD_BINARY: target/${{ matrix.target }}/release/bkmsd
     steps:
       - uses: actions/checkout@v4
+      - name: Install native musl C compiler
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          echo "CC_${CARGO_BUILD_TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - run: rustup update stable --no-self-update
       - run: rustup default stable
+      - run: rustup target add ${{ matrix.target }}
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release
-      - name: Select Python for native packaging
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - name: Verify native preview archive
+          python-version: '3.13'
+      - name: Verify target, package, and test the extracted binary
         run: |
-          python packaging/dist.py
+          python packaging/dist.py --target ${{ matrix.target }}
           python tests/dist_smoke.py target/dist
       - name: Verify isolated CONNECT and upstream TLS trust
-        if: matrix.os == 'ubuntu-24.04'
+        if: runner.os == 'Linux'
         run: timeout 30 python3 tests/forward_tls.py
       - name: Verify systemd unit offline
         if: runner.os == 'Linux'
@@ -55,14 +82,34 @@ jobs:
           timeout 60 python3 -B tests/pip_proxy.py
           timeout 60 python3 -B tests/cli_resume_proxy.py
       - name: Smoke test idle heap samples
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: BKMSD_ROUNDS=2 cargo test --release --locked -p bkmsd --features heap-profile --test persistent pressure -- --ignored --nocapture
-      - name: Retain verified preview on manual runs
-        if: github.event_name == 'workflow_dispatch'
+      - name: Retain verified target
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
-          name: bkmsd-preview-${{ matrix.os }}
+          name: bkmsd-preview-${{ matrix.target }}
           path: target/dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  distribution:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bkmsd-preview-*
+          path: release
+          merge-multiple: true
+      - run: python3 packaging/release_set.py release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bkmsd-all-targets
+          path: release/
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

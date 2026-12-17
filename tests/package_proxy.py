@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SEGMENT = 65536
-BINARY = Path("target/release/bkmsd").resolve()
+BINARY = Path(os.environ.get("BKMSD_BINARY", "target/release/bkmsd")).resolve()
 
 
 class Source(http.server.BaseHTTPRequestHandler):
