@@ -23,9 +23,15 @@ cat > "$dir/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 echo "systemctl $*" >> "$TRACE"
+if [[ $2 == show ]]; then printf '%s\n' "$PROPERTIES"; fi
 exit "${SYSTEMCTL_RC:-0}"
 STUB
-chmod +x "$HOME/.local/bin/bkmsd" "$dir/bin/systemctl"
+cat > "$dir/bin/journalctl" <<'STUB'
+#!/usr/bin/env bash
+echo "journalctl $*" >> "$TRACE"
+exit "${JOURNAL_RC:-0}"
+STUB
+chmod +x "$HOME/.local/bin/bkmsd" "$dir/bin/systemctl" "$dir/bin/journalctl"
 
 expect() {
     local code=$1 trace=$2 actual=0
@@ -46,12 +52,14 @@ echo valid > "$EXPECTED_CONFIG"
 expect 0 check check
 grep -Fxq '{"ok":true}' "$dir/out"
 expect 0 $'check\nsystemctl --user start bkmsd.service' start
+[[ ! -s $dir/out ]]
 
 export XDG_CONFIG_HOME="$dir/custom config"
 export EXPECTED_CONFIG="$XDG_CONFIG_HOME/bkmsd/proxy.toml"
 mkdir -p "$(dirname "$EXPECTED_CONFIG")"
 echo valid > "$EXPECTED_CONFIG"
 expect 0 $'check\nsystemctl --user restart bkmsd.service' restart
+[[ ! -s $dir/out ]]
 SYSTEMCTL_RC=9 expect 9 $'check\nsystemctl --user restart bkmsd.service' restart
 
 echo invalid > "$EXPECTED_CONFIG"
@@ -68,7 +76,28 @@ export EXPECTED_CONFIG="$XDG_CONFIG_HOME/bkmsd/forward.toml" EXPECTED_MODE=forwa
 echo valid > "$EXPECTED_CONFIG"
 expect 0 check --forward check
 expect 0 $'check\nsystemctl --user start bkmsd-forward.service' --forward start
+[[ ! -s $dir/out ]]
+expect 0 $'check\nsystemctl --user restart bkmsd-forward.service' --forward restart
+[[ ! -s $dir/out ]]
 echo invalid > "$EXPECTED_CONFIG"
 expect 17 check --forward restart
 expect 0 'systemctl --user stop bkmsd-forward.service' --forward stop
 expect 2 '' --forward
+
+# Both configs are invalid. Inspection must bypass preflight.
+for unit in bkmsd.service bkmsd-forward.service; do
+    set --
+    if [[ $unit == bkmsd-forward.service ]]; then set -- --forward; fi
+    show="systemctl --user show $unit --all --property=LoadState,ActiveState,SubState,MainPID,NRestarts,MemoryCurrent,ExecMainStartTimestamp"
+    for state in active/running active/exited inactive/dead; do
+        export PROPERTIES="ActiveState=${state%/*}"$'\n'"SubState=${state#*/}"
+        code=3
+        if [[ $state == active/running ]]; then code=0; fi
+        expect "$code" "$show" "$@" status
+        [[ $(<"$dir/out") == "$PROPERTIES" ]]
+    done
+    SYSTEMCTL_RC=8 expect 8 "$show" "$@" status
+    logs="journalctl --user --unit=$unit --lines=100 --no-pager"
+    expect 0 "$logs" "$@" logs
+    JOURNAL_RC=7 expect 7 "$logs" "$@" logs
+done

@@ -14,29 +14,32 @@ function Assert-Equal($actual, $expected) {
 }
 
 $scheduler = [pscustomobject]@{
-    Definition = @{
-        RegistrationInfo = @{}; Principal = @{}; Settings = @{}
-        Triggers = [pscustomobject]@{ Item = @{} }
-        Actions = [pscustomobject]@{ Item = @{} }
-    }
+    Definition = $null
     State = 4
     Calls = @()
     Registration = $null
 }
-$scheduler.Definition.Triggers | Add-Member ScriptMethod Create {
-    if ($args[0] -ne 9) { throw 'Expected logon trigger' }
-    return $this.Item
-}
-$scheduler.Definition.Actions | Add-Member ScriptMethod Create {
-    if ($args[0] -ne 0) { throw 'Expected executable action' }
-    return $this.Item
+$scheduler | Add-Member ScriptMethod NewTask {
+    $this.Definition = @{
+        RegistrationInfo = @{}; Principal = @{}; Settings = @{}
+        Triggers = [pscustomobject]@{ Item = @{} }
+        Actions = [pscustomobject]@{ Item = @{} }
+    }
+    $this.Definition.Triggers | Add-Member ScriptMethod Create {
+        if ($args[0] -ne 9) { throw 'Expected logon trigger' }
+        return $this.Item
+    }
+    $this.Definition.Actions | Add-Member ScriptMethod Create {
+        if ($args[0] -ne 0) { throw 'Expected executable action' }
+        return $this.Item
+    }
+    return $this.Definition
 }
 $scheduler | Add-Member ScriptMethod Connect {}
 $scheduler | Add-Member ScriptMethod GetFolder {
     if ($args[0] -ne '\') { throw 'Expected root folder' }
     return $this
 }
-$scheduler | Add-Member ScriptMethod NewTask { return $this.Definition }
 $scheduler | Add-Member ScriptMethod RegisterTaskDefinition { $this.Registration = $args }
 $scheduler | Add-Member ScriptMethod GetTask {
     if ($args[0] -cne $this.Registration[0]) { throw 'Wrong task name' }
@@ -50,7 +53,9 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) "BKMSD test $([guid]::NewGuid())"
 $null = [IO.Directory]::CreateDirectory($dir)
 try {
     $exe = Join-Path $dir 'proxy test.exe'
-    $config = Join-Path $dir 'proxy test.toml'
+    $configDir = Join-Path $dir 'config files'
+    $null = [IO.Directory]::CreateDirectory($configDir)
+    $config = Join-Path $configDir 'proxy test.toml'
     [IO.File]::WriteAllText($exe, '')
     [IO.File]::WriteAllText($config, '')
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -59,8 +64,7 @@ try {
     foreach ($mode in 'serve', 'forward') {
         $scheduler.Calls = @()
         $scheduler.Registration = $null
-        $scheduler.Definition.RegistrationInfo.Clear()
-        $scheduler.Definition.Actions.Item.Clear()
+        $scheduler.Definition = $null
         $options = @{}
         $name = "BKMSD-Serve-$sid"
         $marker = $serveMarker
@@ -72,6 +76,7 @@ try {
             $otherMarker = $serveMarker
         }
         & $scriptPath install @options -Exe $exe -Config $config
+        Assert-Equal ($scheduler.Calls -join ',') ""
         $reg = $scheduler.Registration
         Assert-Equal $reg[0] $name
         Assert-Equal $reg[2] 2
@@ -87,14 +92,18 @@ try {
         $action = $definition.Actions.Item
         Assert-Equal $action.Path $exe
         Assert-Equal $action.Arguments ('--config "{0}" {1}' -f $config, $mode)
-        Assert-Equal $action.WorkingDirectory $dir
+        Assert-Equal $action.WorkingDirectory $configDir
 
         & $scriptPath start @options
+        Assert-Equal ($scheduler.Calls -join ',') "run"
         $status = & $scriptPath status @options
         Assert-Equal $status.Name $name
         Assert-Equal $status.State 'Running'
+        Assert-Equal ($scheduler.Calls -join ',') "run"
         & $scriptPath stop @options
+        Assert-Equal ($scheduler.Calls -join ',') "run,stop 0"
         & $scriptPath uninstall @options
+        Assert-Equal ($scheduler.Calls -join ',') "run,stop 0,stop 0,delete $name 0"
         $definition.RegistrationInfo.Description = $otherMarker
         try {
             & $scriptPath uninstall @options

@@ -14,19 +14,23 @@ PROBE = "bytes=0-0"
 
 
 def check_ranges(requests, size, start_at, stop_at):
-    assert requests.count(PROBE) == 1, requests
+    if requests.count(PROBE) != 1:
+        raise AssertionError(requests)
     ranges = []
     for request in requests:
         if request == PROBE:
             continue
         match = re.fullmatch(r"bytes=(\d+)-(\d+)", request)
-        assert match, requests
+        if not match:
+            raise AssertionError(requests)
         ranges.append(tuple(map(int, match.groups())))
     cursor = start_at
     for start, end in sorted(ranges):
-        assert start == cursor and start <= end < size, requests
+        if not (start == cursor and start <= end < size):
+            raise AssertionError(requests)
         cursor = end + 1
-    assert cursor == stop_at, requests
+    if cursor != stop_at:
+        raise AssertionError(requests)
 
 
 COMMANDS = {
@@ -67,7 +71,8 @@ def verify(root):
                         listen = address.removeprefix("http://")
                         subprocess.run([*command, output.name, f"{address}/{output.name}"],
                                        cwd=root, env=env, check=True, timeout=30)
-                    assert output.read_bytes() == data, (name, offset, server.requests)
+                    if output.read_bytes() != data:
+                        raise AssertionError((name, offset, server.requests))
                     check_ranges(server.requests, size, offset, missing_end)
         finally:
             server.shutdown()

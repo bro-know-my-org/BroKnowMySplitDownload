@@ -6,9 +6,10 @@ case "${1:-}" in
     --forward) template=bkmsd-forward.service; mode=forward; config=forward.toml ;;
     *) echo "Usage: $0 [--forward]" >&2; exit 2 ;;
 esac
-dir=$(mktemp -d)
+: "${XDG_RUNTIME_DIR:?}"
+dir=$(mktemp -d "$XDG_RUNTIME_DIR/bkmsd.XXXXXXXXXX")
 unit="bkmsd-test-${dir##*/}.service"
-file="${XDG_RUNTIME_DIR:?}/systemd/user/$unit"
+file="$XDG_RUNTIME_DIR/systemd/user/$unit"
 cleanup() {
     systemctl --user stop "$unit" || true
     systemctl --user reset-failed "$unit" 2>/dev/null || true
@@ -27,8 +28,10 @@ upstream = "http://127.0.0.1:1"
 stats_secs = 1
 listen = "127.0.0.1:0"
 TOML
-sed "s|%h/.local/bin/bkmsd|$dir/bkmsd|;s|%E/bkmsd/$config|$dir/$config|" \
+runtime="%t/${dir##*/}"
+sed "s|%h/.local/bin/bkmsd|$runtime/bkmsd|;s|%E/bkmsd/$config|$runtime/$config|" \
     "packaging/systemd/$template" > "$file"
+grep -Fxq "ExecStart=$runtime/bkmsd --config $runtime/$config $mode" "$file"
 "$dir/bkmsd" --config "$dir/$config" "$mode" --check
 systemd-analyze --user verify "$file"
 property() {

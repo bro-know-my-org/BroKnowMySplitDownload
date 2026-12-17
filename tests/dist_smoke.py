@@ -53,7 +53,7 @@ def unpack(package, root):
 
 def verify_download(run, root):
     # Exercise the extracted binary, including the range scheduler and SHA-256.
-    data = bytes(range(256)) * 32
+    data = b"".join(i.to_bytes(4, "big") for i in range(2048))
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
         server.data, server.name, server.requests = data, "sample.bin", []
         thread = threading.Thread(target=server.serve_forever, daemon=True)

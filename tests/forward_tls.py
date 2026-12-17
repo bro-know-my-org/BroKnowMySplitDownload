@@ -9,7 +9,10 @@ import tempfile
 import threading
 from pathlib import Path
 
-DATA = bytes(range(256)) * 4096
+if not __debug__:
+    raise RuntimeError("TLS validation requires Python assertions")
+
+DATA = b"".join(i.to_bytes(4, "big") for i in range(262144))
 ranges = []
 
 

@@ -56,7 +56,7 @@ class ReleaseSet(unittest.TestCase):
         self.check()
 
     def test_wrong_version(self):
-        self.archive.rename(self.directory / self.archive.name.replace("9.8.7", "9.8.6"))
+        (self.script.parents[1] / "Cargo.toml").write_text('[workspace.package]\nversion = "9.8.8"\n')
         self.check()
 
     def test_missing(self):

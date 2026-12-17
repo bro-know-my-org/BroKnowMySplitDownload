@@ -91,7 +91,8 @@ def verify(root, name, data, download, *, allow_revalidation=False):
             server.shutdown()
             thread.join(timeout=5)
     for phase in ["cold", "warm"]:
-        assert (root / phase / name).read_bytes() == data, f"{phase} package mismatch"
+        if (root / phase / name).read_bytes() != data:
+            raise AssertionError(f"{phase} package mismatch")
     probe = "bytes=0-0"
     payload = [f"bytes={i}-{min(i + SEGMENT, len(data)) - 1}"
                for i in range(0, len(data), SEGMENT)]
