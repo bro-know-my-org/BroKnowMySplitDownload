@@ -62,11 +62,13 @@ impl Endpoint {
         stream: Upgraded,
         mut stop: crate::lifecycle::Shutdown,
     ) -> Result<()> {
-        let tls = tokio::time::timeout(
+        let tls = tokio::select! {
+            _ = stop.changed() => return Ok(()),
+            result = tokio::time::timeout(
             Duration::from_secs(10),
             self.accept.accept(TokioIo::new(stream)),
-        )
-        .await??;
+        ) => result??,
+        };
         let service = service_fn(|req: http::Request<hyper::body::Incoming>| async {
             let mut hosts = req.headers().get_all(HOST).iter();
             let host = hosts.next().and_then(|h| h.to_str().ok());

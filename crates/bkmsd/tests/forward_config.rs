@@ -65,15 +65,17 @@ async fn check_isolates_proxy_and_resolves_overrides_without_binding() {
 #[tokio::test]
 async fn check_rejects_unsafe_bind_and_incomplete_tls() {
     let tmp = tempfile::tempdir().unwrap();
-    for options in [
-        "listen='0.0.0.0:0'",
-        "tls_origin='example.org:443'",
-        "tls_cert='cert.pem'",
-        "tls_key='private-marker.pem'",
+    let tls = "TLS origin, certificate and key must be provided together";
+    for (options, diagnostic) in [
+        ("listen='0.0.0.0:0'", "proxy requires a loopback address"),
+        ("tls_origin='example.org:443'", tls),
+        ("tls_cert='cert.pem'", tls),
+        ("tls_key='private-marker.pem'", tls),
     ] {
         let config = format!("[forward]\n{options}");
         let out = check(forward(tmp.path(), &config), &[]).await;
-        assert!(!out.status.success(), "{options}");
+        assert_eq!(out.status.code(), Some(1), "{options}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic));
         assert!(out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("private-marker"));
     }
@@ -82,17 +84,28 @@ async fn check_rejects_unsafe_bind_and_incomplete_tls() {
 #[tokio::test]
 async fn forward_binds_ephemeral_port_from_config() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut child = forward(tmp.path(), "[forward]\nlisten='127.0.0.1:0'")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let next = timeout(LIMIT, lines.next_line()).await.unwrap();
-    let line = next.unwrap().unwrap();
-    let listen = line.strip_prefix("Listening on http://").unwrap();
-    let addr: SocketAddr = listen.parse().unwrap();
-    assert_eq!(addr.ip().to_string(), "127.0.0.1");
-    assert_ne!(addr.port(), 0);
-    assert_ne!(addr.port(), 8899);
+    let config = "[forward]\nlisten='127.0.0.1:0'";
+    assert_eq!(
+        report(check(forward(tmp.path(), config), &[]).await)["listen"],
+        "127.0.0.1:0"
+    );
+    let start = async || {
+        let mut child = forward(tmp.path(), config)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let next = timeout(LIMIT, lines.next_line()).await.unwrap();
+        let line = next.unwrap().unwrap();
+        let listen = line.strip_prefix("Listening on http://").unwrap();
+        let addr: SocketAddr = listen.parse().unwrap();
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        assert_ne!(addr.port(), 0);
+        (child, addr)
+    };
+    let (mut child, first) = start().await;
+    let (mut other, second) = start().await;
+    assert_ne!(first, second);
+    other.kill().await.unwrap();
     child.kill().await.unwrap();
 }

@@ -311,7 +311,7 @@ async fn main() -> Result<()> {
         _ => None,
     }
     .unwrap_or_default();
-    let reporter = telemetry::Reporter((seconds > 0).then(Default::default));
+    let reporter = telemetry::Reporter::new(seconds > 0)?;
     let task = execute(
         cli.command,
         config,
@@ -347,12 +347,12 @@ async fn main() -> Result<()> {
     let phase = tokio::select! {
         result = drain => { result?; "stopped" },
         _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
-            eprintln!("Shutdown deadline reached, closing remaining connections");
+            // Do not block the shutdown deadline on a stalled stderr pipe.
             "timeout"
         }
         signal = tokio::signal::ctrl_c() => { signal?; "interrupted" }
     };
-    reporter.emit(phase);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reporter.emit(phase)).await;
     Ok(())
 }
 
@@ -393,7 +393,14 @@ async fn execute(
             download::bench(config, url, concurrency, reporting).await
         }
         Command::Forward { options, check, .. } => {
-            forward::serve(reporter.attach(Engine::new(config)?), options, check, stop).await
+            forward::serve(
+                reporter,
+                reporter.attach(Engine::new(config)?),
+                options,
+                check,
+                stop,
+            )
+            .await
         }
         Command::Serve {
             listen,
@@ -426,8 +433,14 @@ async fn execute(
                 );
                 return Ok(());
             }
-            let (engine, pool) = storage.open(reporter.attach(engine), reporter)?;
-            proxy::serve(engine, listen, upstream, pool, stop).await
+            let engine = reporter.attach(engine);
+            let (engine, pool) = if matches!(storage, service::Mode::Direct) {
+                (engine, None)
+            } else {
+                let stats = reporter.clone();
+                tokio::task::spawn_blocking(move || storage.open(engine, &stats)).await??
+            };
+            proxy::serve(reporter, engine, listen, upstream, pool, stop).await
         }
     }
 }

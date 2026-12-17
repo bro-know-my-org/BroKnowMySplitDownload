@@ -18,7 +18,12 @@ pub async fn accept<F: Future<Output = ()> + Send + 'static>(
             _ = stop.changed() => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => {
-                tasks.spawn(connection(accepted?.0, stop.clone()));
+                match accepted {
+                    Ok((stream, _)) => { tasks.spawn(connection(stream, stop.clone())); }
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted) => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }

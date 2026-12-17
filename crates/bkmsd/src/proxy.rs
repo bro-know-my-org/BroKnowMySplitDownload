@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 pub async fn serve(
+    reporter: &crate::telemetry::Reporter,
     engine: Engine,
     listen: SocketAddr,
     upstream: Uri,
@@ -19,6 +20,7 @@ pub async fn serve(
 ) -> Result<()> {
     let listener = TcpListener::bind(listen).await?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
+    reporter.listening();
     run(engine, listener, upstream, pool, stop).await
 }
 

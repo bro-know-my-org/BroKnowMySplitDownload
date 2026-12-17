@@ -37,6 +37,9 @@ async fn signal(child: &mut Child, addr: SocketAddr, sig: &str) {
         match TcpStream::connect(addr).await {
             Ok(_) => sleep(Duration::from_millis(10)).await,
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => break,
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                sleep(Duration::from_millis(10)).await
+            }
             Err(e) => panic!("{e}"),
         }
     }

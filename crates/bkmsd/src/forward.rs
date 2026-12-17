@@ -55,6 +55,7 @@ impl Options {
 }
 
 pub async fn serve(
+    reporter: &crate::telemetry::Reporter,
     engine: Engine,
     options: Options,
     check: bool,
@@ -86,6 +87,7 @@ pub async fn serve(
     }
     let listener = TcpListener::bind(listen).await?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
+    reporter.listening();
     crate::lifecycle::accept(listener, stop, |socket, mut stop| {
         let engine = engine.clone();
         let tls = tls.clone();

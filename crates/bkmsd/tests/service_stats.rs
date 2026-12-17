@@ -36,7 +36,10 @@ async fn snapshot(
         let stats: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(stats["event"], "proxy_stats");
         if stats["phase"] == "running"
-            && (phase == "stopped" || stats["upstream_bytes"].as_u64().unwrap() < bytes as u64)
+            && (phase == "stopped"
+                || stats["upstream_bytes"].as_u64().unwrap() < bytes as u64
+                || stats["cache_hit_bytes"].as_u64().unwrap() < hits as u64
+                || stats["cache_write_bytes"].as_u64().unwrap() < writes as u64)
         {
             continue;
         }
@@ -51,6 +54,16 @@ async fn snapshot(
         }
         break;
     }
+}
+
+#[cfg(unix)]
+async fn terminate(child: &tokio::process::Child) {
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().unwrap().to_string()])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
 }
 
 async fn exercise(forward: bool) {
@@ -98,12 +111,7 @@ async fn exercise(forward: bool) {
     }
     #[cfg(unix)]
     {
-        let status = Command::new("kill")
-            .args(["-TERM", &child.id().unwrap().to_string()])
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
+        terminate(&child).await;
         snapshot(&mut lines, "stopped", &origin, writes, writes).await;
         assert!(child.wait().await.unwrap().success());
         assert!(lines.next_line().await.unwrap().is_none());
@@ -156,6 +164,15 @@ async fn zero_overrides_config_and_forward_defaults_to_silent() {
                 .await
                 .is_err()
         );
+        #[cfg(unix)]
+        timeout(Duration::from_secs(10), async {
+            terminate(&proxy).await;
+            assert!(lines.next_line().await.unwrap().is_none());
+            assert!(proxy.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap();
+        #[cfg(not(unix))]
         proxy.kill().await.unwrap();
     }
 }
