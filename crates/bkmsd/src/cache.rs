@@ -81,7 +81,7 @@ fn verified_copy(mut source: File, target: &Path, digest: &str) -> Result<Option
 }
 
 impl Entry {
-    pub async fn restore(&self, output: &Path) -> Result<bool> {
+    pub async fn restore(&self, output: &Path) -> Result<Option<u64>> {
         let (path, digest, lock) = (self.path.clone(), self.digest.clone(), self.lock.clone());
         let target = output.to_owned();
         let copy = spawn_blocking(move || {
@@ -96,10 +96,11 @@ impl Entry {
         .await??;
         // Do not publish from a detached blocking task after cancellation.
         let Some(temp) = copy else {
-            return Ok(false);
+            return Ok(None);
         };
+        let len = temp.as_file().metadata()?.len();
         temp.persist_noclobber(output)?;
-        Ok(true)
+        Ok(Some(len))
     }
 
     pub async fn store(&self, published: &Path) -> Result<()> {
@@ -130,9 +131,9 @@ mod tests {
         let entry = acquire(root, &digest).await?;
         let output = root.join("out");
         let source = root.join("source");
-        assert!(!entry.restore(&output).await?);
+        assert!(entry.restore(&output).await?.is_none());
         fs::write(&entry.path, b"corrupt")?;
-        assert!(!entry.restore(&output).await?);
+        assert!(entry.restore(&output).await?.is_none());
         assert!(!output.exists());
         fs::write(&source, &data)?;
         entry.store(&source).await?;
@@ -140,7 +141,7 @@ mod tests {
         assert!(entry.store(&source).await.is_err());
         assert!(entry.restore(&source).await.is_err());
         assert_eq!(fs::read(source)?, b"changed");
-        assert!(entry.restore(&output).await?);
+        assert!(entry.restore(&output).await?.is_some());
         assert_eq!(fs::read(output)?, data);
         Ok(())
     }
@@ -152,7 +153,7 @@ mod tests {
         assert!(acquire(root, &"/".repeat(64)).await.is_err());
         let digest = "a".repeat(64);
         let first = acquire(root, &digest).await?;
-        assert!(!first.restore(&root.join("out")).await?);
+        assert!(first.restore(&root.join("out")).await?.is_none());
         let limit = Duration::from_secs(2);
         let _other = timeout(limit, acquire(root, &"b".repeat(64))).await??;
         let upper = digest.to_uppercase();

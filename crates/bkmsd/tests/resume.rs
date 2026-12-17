@@ -15,7 +15,7 @@ const LEN: usize = 12 * MIB;
 const SEGMENT: usize = 256 * 1024;
 
 async fn download(cmd: &mut Command) -> Value {
-    let output = timeout(Duration::from_secs(30), cmd.output())
+    let output = timeout(Duration::from_secs(30), cmd.kill_on_drop(true).output())
         .await
         .expect("download timed out")
         .unwrap();
@@ -63,9 +63,10 @@ async fn killed_download_resumes_missing_suffix_then_hits_cache() {
     .expect("no resumable prefix");
     child.kill().await.unwrap();
 
-    let before = origin.records().len();
+    let checkpoint: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
     let report = download(&mut cmd).await;
     let resumed = report["resumed_bytes"].as_u64().unwrap() as usize;
+    assert_eq!(checkpoint["bytes"], resumed);
     assert!((1..LEN).contains(&resumed));
     eprintln!(
         "resumed={resumed} remaining={} upstream={}",
@@ -88,6 +89,13 @@ async fn killed_download_resumes_missing_suffix_then_hits_cache() {
     assert!(!sidecar.try_exists().unwrap());
 
     let records = origin.records();
+    let mut probes = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.range.as_deref() == Some("bytes=0-0"));
+    assert_eq!(probes.next().unwrap().0, 0);
+    let before = probes.next().unwrap().0;
+    assert!(probes.next().is_none());
     let interrupted = records[..before].iter().map(|r| r.sent).sum::<usize>();
     let total = records.iter().map(|r| r.sent).sum::<usize>();
     eprintln!(

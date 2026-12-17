@@ -92,22 +92,22 @@ impl Checkpoint {
         })
     }
 
-    pub fn begin(
-        &mut self,
+    pub async fn begin(
+        mut self,
         url: &Url,
         response: &http::Response<bkmsd_core::Body>,
-    ) -> Result<(u64, Sha256)> {
+    ) -> Result<(Self, u64, Sha256)> {
         if response.status() == 206 {
             let prefix = self
                 .prefix(url)
                 .ok_or_else(|| anyhow::anyhow!("unexpected suffix"))?;
-            self.file.as_ref().unwrap().set_len(prefix.bytes)?;
-            return Ok((prefix.bytes, self.hash.clone()));
+            return spawn_blocking(move || {
+                self.file.as_ref().unwrap().set_len(prefix.bytes)?;
+                let hash = self.hash.clone();
+                Ok((self, prefix.bytes, hash))
+            })
+            .await?;
         }
-        self.file = None;
-        let _ = fs::remove_file(self.path.with_extension("resume"));
-        let temp = NamedTempFile::new_in(self.path.parent().unwrap())?;
-        self.file = Some(temp.persist(self.path.with_extension("part"))?);
         self.record = if response
             .extensions()
             .get::<bkmsd_core::Stats>()
@@ -125,7 +125,14 @@ impl Checkpoint {
         } else {
             None
         };
-        Ok((0, Sha256::new()))
+        spawn_blocking(move || {
+            self.file = None;
+            let _ = fs::remove_file(self.path.with_extension("resume"));
+            let temp = NamedTempFile::new_in(self.path.parent().unwrap())?;
+            self.file = Some(temp.persist(self.path.with_extension("part"))?);
+            Ok((self, 0, Sha256::new()))
+        })
+        .await?
     }
 
     pub async fn append(mut self, data: Bytes, end: u64, hash: Sha256) -> Result<Self> {
@@ -152,11 +159,13 @@ impl Checkpoint {
 
 pub fn finish(entry: &Entry, expected: &str, digest: &str) -> Result<()> {
     let part = entry.path.with_extension("part");
-    let _ = fs::remove_file(entry.path.with_extension("resume"));
-    if !expected.eq_ignore_ascii_case(digest) {
+    if expected.eq_ignore_ascii_case(digest) {
+        fs::rename(part, &entry.path)?;
+    } else {
+        let _ = fs::remove_file(entry.path.with_extension("resume"));
         let _ = fs::remove_file(part);
         anyhow::bail!("SHA-256 mismatch, got {digest}");
     }
-    fs::rename(part, &entry.path)?;
+    let _ = fs::remove_file(entry.path.with_extension("resume"));
     Ok(())
 }

@@ -85,9 +85,11 @@ async fn bench_reports_actual_payload_for_each_run() {
         String::from_utf8_lossy(&result.stderr)
     );
     let rows = String::from_utf8(result.stdout).unwrap();
-    assert_eq!(rows.lines().count(), 5);
-    for row in rows.lines() {
+    let expected = [1, 2, 4, 8, 16];
+    assert_eq!(rows.lines().count(), expected.len());
+    for (row, concurrency) in rows.lines().zip(expected) {
         let value: serde_json::Value = serde_json::from_str(row).unwrap();
+        assert_eq!(value["concurrency"], concurrency);
         assert_eq!(value["stats"]["upstream_bytes"], len + 1);
         assert_eq!(value["stats"]["requests"], 5);
         // The fixture explicitly closes each connection after one request.
@@ -230,9 +232,12 @@ async fn measure_cancel_cost(workers: usize, part: &str, mode: &str) -> usize {
         client.read_exact(&mut prefix).await.unwrap();
         assert_eq!(prefix, content(prefix.len()));
         sleep(Duration::from_millis(600)).await;
+        let at_drop = origin.records().len();
         drop(client);
         sleep(Duration::from_millis(250)).await;
         let records = origin.records();
+        // Up to one window of requests may still be reaching the origin.
+        assert!(records.len() <= at_drop + workers);
         let sent = records.iter().map(|r| r.sent).sum::<usize>();
         let mut seen = std::collections::HashSet::new();
         for r in &records {
@@ -301,11 +306,13 @@ async fn timeout_reports_partial_first_segment_and_removes_temporary_file() {
 #[tokio::test]
 async fn failed_bench_reports_before_headers() {
     let origin = Origin::start(256 * 1024, Fault::BadRange).await;
-    let output = cli()
-        .args(["bench", &origin.url, "-c", "1"])
-        .output()
-        .await
-        .unwrap();
+    let output = timeout(
+        Duration::from_secs(15),
+        cli().args(["bench", &origin.url, "-c", "1"]).output(),
+    )
+    .await
+    .expect("bench did not exit after malformed response")
+    .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let log = String::from_utf8(output.stderr).unwrap();

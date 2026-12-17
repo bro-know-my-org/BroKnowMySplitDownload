@@ -146,7 +146,7 @@ async fn transfer(
     writer: impl AsyncWrite + Unpin,
     checkpoint: Option<Checkpoint>,
     reporting: Reporting,
-    finish: impl FnOnce(&str) -> Result<()>,
+    finish: impl AsyncFnOnce(&str) -> Result<()>,
 ) -> Result<Value> {
     let mut monitor = Monitor {
         config: engine.config(),
@@ -169,17 +169,19 @@ async fn transfer(
             }
         }
     };
-    monitor.active = false;
     let Some(result) = result else {
+        monitor.active = false;
         monitor.emit("timeout");
         anyhow::bail!("transfer timed out");
     };
-    result
-        .and_then(|transfer| {
-            finish(&transfer.digest)?;
-            Ok(transfer.report)
-        })
-        .inspect_err(|_| monitor.emit("failed"))
+    let result = async {
+        let transfer = result?;
+        finish(&transfer.digest).await?;
+        Ok(transfer.report)
+    }
+    .await;
+    monitor.active = false;
+    result.inspect_err(|_| monitor.emit("failed"))
 }
 
 async fn stream(
@@ -191,8 +193,12 @@ async fn stream(
 ) -> Result<Transfer> {
     let start = monitor.start;
     let (url, response) = fetch(engine, url, monitor, checkpoint.as_ref()).await?;
-    let (resumed, mut hasher) = match &mut checkpoint {
-        Some(state) => state.begin(&url, &response)?,
+    let (resumed, mut hasher) = match checkpoint.take() {
+        Some(state) => {
+            let (state, bytes, hash) = state.begin(&url, &response).await?;
+            checkpoint = Some(state);
+            (bytes, hash)
+        }
         None => (0, Sha256::new()),
     };
     let stats = response.extensions().get::<Stats>().cloned();
@@ -285,8 +291,7 @@ pub async fn download(
         let start = Instant::now();
         let digest = sha256.as_deref().context("cache requires --sha256")?;
         let entry = crate::cache::acquire(&dir, digest).await?;
-        if entry.restore(&output).await? {
-            let bytes = output.metadata()?.len();
+        if let Some(bytes) = entry.restore(&output).await? {
             let result = json!({
                 "cache": "hit", "bytes": bytes, "sha256": digest.to_ascii_lowercase(),
                 "elapsed_ms": start.elapsed().as_secs_f64()*1000.0,
@@ -304,13 +309,16 @@ pub async fn download(
                 tokio::io::sink(),
                 Some(checkpoint),
                 reporting,
-                |actual| crate::resume::finish(&entry, digest, actual),
+                async |actual| {
+                    crate::resume::finish(&entry, digest, actual)?;
+                    ensure!(
+                        entry.restore(&output).await?.is_some(),
+                        "cached file failed verification"
+                    );
+                    Ok(())
+                },
             )
             .await?;
-            ensure!(
-                entry.restore(&output).await?,
-                "cached file failed verification"
-            );
             report["cache"] = json!("stored");
             println!("{report}");
             return Ok(());
@@ -325,7 +333,7 @@ pub async fn download(
         .unwrap_or(Path::new("."));
     let (file, temp) = NamedTempFile::new_in(dir)?.into_parts();
     let writer = BufWriter::new(tokio::fs::File::from_std(file));
-    let mut report = transfer(&engine, url, writer, None, reporting, |digest| {
+    let mut report = transfer(&engine, url, writer, None, reporting, async |digest| {
         publish(temp, &output, sha256.as_deref(), digest)
     })
     .await?;
@@ -350,8 +358,8 @@ pub async fn bench(
 ) -> Result<()> {
     let url = validate_url(Url::parse(&url)?)?;
     ensure!(
-        !concurrency.is_empty() && !concurrency.contains(&0),
-        "expected positive concurrency values"
+        !concurrency.is_empty() && concurrency.iter().all(|n| (1..=32).contains(n)),
+        "expected concurrency values in 1..=32"
     );
     let mut baseline = None;
     for count in concurrency {
@@ -364,7 +372,7 @@ pub async fn bench(
             tokio::io::sink(),
             None,
             reporting,
-            |digest| {
+            async |digest| {
                 ensure!(
                     baseline.get_or_insert_with(|| digest.to_owned()) == digest,
                     "benchmark content changed"
