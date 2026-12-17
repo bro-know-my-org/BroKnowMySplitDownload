@@ -2,7 +2,7 @@
 mod adaptive;
 mod range;
 mod transfer;
-pub use transfer::{SegmentCache, SegmentFuture, SegmentSource};
+pub use transfer::{SegmentCache, SegmentFuture, SegmentSource, Sharing};
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -123,6 +123,7 @@ pub struct Traffic {
 #[derive(Clone)]
 pub struct Engine {
     traffic: Option<Traffic>,
+    share_policy: Option<fn(&HeaderMap) -> Option<()>>,
     cache: Option<Arc<dyn SegmentCache>>,
     config: Config,
     client: Http,
@@ -130,6 +131,10 @@ pub struct Engine {
     global: Arc<Semaphore>,
     hosts: Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Semaphore>>>>,
 }
+
+/// The upstream declared trailers before hop-by-hop headers were removed.
+#[derive(Clone, Copy)]
+pub struct DeclaredTrailers;
 
 fn strip(headers: &mut HeaderMap) {
     let names: Vec<_> = headers
@@ -172,6 +177,12 @@ impl Engine {
         self
     }
 
+    /// Check every contributing segment before publishing a coalesced response.
+    pub fn with_share_policy(mut self, policy: fn(&HeaderMap) -> Option<()>) -> Self {
+        self.share_policy = Some(policy);
+        self
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -199,6 +210,7 @@ impl Engine {
             .build(connector);
         Ok(Self {
             traffic: None,
+            share_policy: None,
             cache: None,
             config,
             client,
@@ -223,9 +235,24 @@ impl Engine {
         if let Some(t) = &self.traffic {
             t.requests.fetch_add(1, Relaxed);
         }
-        let mut response = timeout(Duration::from_secs(30), self.client.request(request)).await??;
+        let mut response = if request.body().is_end_stream() {
+            timeout(Duration::from_secs(30), self.client.request(request)).await??
+        } else {
+            let (progress, updates) = tokio::sync::watch::channel(());
+            let request = request.map(|body| {
+                body.map_frame(move |frame| {
+                    progress.send_replace(());
+                    frame
+                })
+                .boxed_unsync()
+            });
+            await_headers(self.client.request(request), updates).await??
+        };
         if let Some(info) = response.extensions().get::<HttpInfo>() {
             stats.observe_connection(info);
+        }
+        if response.headers().contains_key(TRAILER) {
+            response.extensions_mut().insert(DeclaredTrailers);
         }
         strip(response.headers_mut());
         Ok(response)
@@ -290,6 +317,7 @@ impl Engine {
             let mut probe = headers.clone();
             probe.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
             probe.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+            let changed = probe != headers;
             let response = self.request(&uri, probe, &stats).await?;
             if response.status() == 206 {
                 let (parts, body) = response.into_parts();
@@ -306,7 +334,10 @@ impl Engine {
                     if let Some(t) = &self.traffic {
                         t.probe_bytes.fetch_add(1, Relaxed);
                     }
-                    if let Some(tag) = range::strong_etag(&parts.headers) {
+                    if let Some(tag) = range::strong_etag(&parts.headers)
+                        && ((self.share_policy.is_none() && self.cache.is_none())
+                            || parts.extensions.get::<DeclaredTrailers>().is_none())
+                    {
                         stats.decision = "below_threshold_or_unsatisfiable";
                         if let Some(p) = prefix
                             && p.total == size
@@ -341,7 +372,7 @@ impl Engine {
                         }
                     }
                 }
-            } else if response.status() != 416
+            } else if !(changed && matches!(response.status().as_u16(), 400 | 406 | 416))
                 && !(response.status() == 200 && headers.contains_key(RANGE))
             {
                 stats.decision = "probe_reused";
@@ -351,6 +382,40 @@ impl Engine {
         let response = self.request(&uri, headers, &stats).await?;
         Ok(plain(response, stats, self.traffic.clone()))
     }
+}
+
+// A dropped upload sender starts the final header wait. An early response
+// can complete even while the request body is still being polled.
+async fn await_headers<T>(
+    response: impl Future<Output = T>,
+    mut updates: tokio::sync::watch::Receiver<()>,
+) -> Result<T> {
+    let mut response = std::pin::pin!(response);
+    let idle = Duration::from_secs(30);
+    loop {
+        tokio::select! {
+            result = &mut response => return Ok(result),
+            update = timeout(idle, updates.changed()) => {
+                if update?.is_err() {
+                    return Ok(timeout(idle, response).await?);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn progressing_upload_can_outlast_header_timeout() {
+    let (tx, rx) = tokio::sync::watch::channel(());
+    let origin = async move {
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            tx.send_replace(());
+        }
+        drop(tx);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    };
+    await_headers(origin, rx).await.unwrap();
 }
 
 fn plain(

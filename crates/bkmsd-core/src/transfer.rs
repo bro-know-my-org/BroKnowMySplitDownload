@@ -7,6 +7,20 @@ use tokio::time::{Instant, sleep_until};
 use tokio::{sync::OwnedSemaphorePermit, time::sleep};
 use tokio_util::task::AbortOnDropHandle;
 
+fn interrupted(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        })
+    })
+}
+
 // A short body can be resumed. Once the payload is full, only framing may
 // remain. Failure in that phase must never cause a replay.
 pub(super) async fn read(
@@ -29,7 +43,14 @@ pub(super) async fn read(
                 }
             }
             _ if finalizing => bail!("incomplete HTTP framing after full payload"),
-            _ => return Ok(false),
+            Err(_) => return Ok(false),
+            Ok(Some(Err(error))) => {
+                let error = anyhow::Error::new(error);
+                if interrupted(&error) {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
         }
     }
 }
@@ -66,7 +87,7 @@ struct Plan {
     headers: HeaderMap,
     snapshot: (u64, HeaderValue),
     host: Arc<Semaphore>,
-    resume_at: std::sync::Mutex<Instant>,
+    resume_at: std::sync::Mutex<Option<Instant>>,
     stats: Stats,
 }
 
@@ -75,6 +96,7 @@ struct Plan {
 // must not have to release previous frames to obtain the next one.
 struct Segment {
     bytes: Bytes,
+    shareable: bool,
     _credit: OwnedSemaphorePermit,
 }
 
@@ -95,13 +117,14 @@ impl Plan {
         permit: OwnedSemaphorePermit,
     ) -> Result<Segment> {
         let len = span.end - span.start;
-        let bytes = match (&self.engine.cache, &self.cache_key) {
-            (Some(cache), Some(key)) => cache.read(key, span, self.as_ref()).await?,
-            _ => self.network(span).await?.0,
+        let (bytes, shareable) = match (&self.engine.cache, &self.cache_key) {
+            (Some(cache), Some(key)) => (cache.read(key, span, self.as_ref()).await?, true),
+            _ => self.network(span).await?,
         };
         ensure!(bytes.len() as u64 == len, "invalid cached segment length");
         Ok(Segment {
             bytes,
+            shareable,
             _credit: permit,
         })
     }
@@ -121,7 +144,11 @@ impl Plan {
             let (_host, _global) = loop {
                 let host = self.host.acquire().await?;
                 let global = self.engine.global.acquire().await?;
-                let until = *self.resume_at.lock().unwrap();
+                let until = self
+                    .resume_at
+                    .lock()
+                    .unwrap()
+                    .ok_or_else(|| anyhow::anyhow!("plan stopped by Retry-After policy"))?;
                 if until <= Instant::now() {
                     break (host, global);
                 }
@@ -141,17 +168,7 @@ impl Plan {
                 Ok(response) => response,
                 Err(err)
                     if attempt < 2
-                        && (err.is::<tokio::time::error::Elapsed>()
-                            || err.chain().any(|cause| {
-                                cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                                    matches!(
-                                        e.kind(),
-                                        std::io::ErrorKind::ConnectionReset
-                                            | std::io::ErrorKind::TimedOut
-                                            | std::io::ErrorKind::UnexpectedEof
-                                    )
-                                })
-                            })) =>
+                        && (err.is::<tokio::time::error::Elapsed>() || interrupted(&err)) =>
                 {
                     continue;
                 }
@@ -162,14 +179,15 @@ impl Plan {
                 if let Some(t) = &self.engine.traffic {
                     t.rate_limits.fetch_add(1, Relaxed);
                 }
-                let delay = match response.headers().get(RETRY_AFTER) {
-                    None => 1,
-                    Some(value) => value.to_str()?.parse::<u64>()?,
-                };
-                ensure!(delay <= 5, "Retry-After exceeds retry policy");
-                ensure!(attempt < 2, "upstream unavailable: {}", response.status());
+                let delay = response.headers().get(RETRY_AFTER).map_or(Some(1), |v| {
+                    v.to_str().ok()?.parse::<u64>().ok().filter(|&n| n <= 5)
+                });
                 let mut until = self.resume_at.lock().unwrap();
-                *until = (*until).max(Instant::now() + Duration::from_secs(delay));
+                *until = until
+                    .zip(delay)
+                    .map(|(old, secs)| old.max(Instant::now() + Duration::from_secs(secs)));
+                ensure!(until.is_some(), "Retry-After exceeds retry policy");
+                ensure!(attempt < 2, "upstream unavailable: {}", response.status());
                 continue;
             }
             ensure!(
@@ -182,8 +200,12 @@ impl Plan {
                     == Some(&self.snapshot),
                 "invalid segment metadata or changed representation"
             );
+            storable &= response.extensions().get::<DeclaredTrailers>().is_none();
             if let Some(cache) = &self.engine.cache {
                 storable &= cache.allows(response.headers());
+            }
+            if let Some(policy) = self.engine.share_policy {
+                storable &= policy(response.headers()).is_some();
             }
             if read(
                 response.into_body(),
@@ -264,6 +286,41 @@ impl Plan {
     }
 }
 
+/// Response extension for callers that opt into segment sharing checks.
+#[derive(Clone)]
+pub struct Sharing {
+    allowed: Arc<std::sync::atomic::AtomicBool>,
+    plan: Arc<Plan>,
+}
+
+impl Sharing {
+    /// Check after each frame, before forwarding it to other readers.
+    pub fn allowed(&self) -> bool {
+        self.allowed.load(Relaxed)
+    }
+
+    /// Continue one reader from an absolute offset under the same If-Match.
+    pub fn private_suffix(&self, offset: u64) -> Body {
+        let original = &self.plan;
+        let span = offset.max(original.request_span.start)..original.request_span.end;
+        let plan = Arc::new(Plan {
+            request_span: span.clone(),
+            cache_key: None,
+            engine: original.engine.clone(),
+            uri: original.uri.clone(),
+            headers: original.headers.clone(),
+            snapshot: original.snapshot.clone(),
+            host: original.host.clone(),
+            resume_at: std::sync::Mutex::new(Some(Instant::now())),
+            stats: Stats::default(),
+        });
+        let stream = plan
+            .ordered(span)
+            .map(|segment| segment.map(|s| Frame::data(s.bytes)));
+        StreamBody::new(stream).boxed_unsync()
+    }
+}
+
 impl Engine {
     pub(super) async fn parallel(
         &self,
@@ -277,6 +334,7 @@ impl Engine {
         let cache_key = self
             .cache
             .as_ref()
+            .filter(|_| self.share_policy.is_none())
             .and_then(|c| c.key(&uri, &headers, &meta, snapshot.0));
         let partial = headers.contains_key(RANGE);
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
@@ -287,20 +345,34 @@ impl Engine {
             cache_key,
             engine: self.clone(),
             host: self.host_limit(&uri),
-            resume_at: std::sync::Mutex::new(Instant::now()),
+            resume_at: std::sync::Mutex::new(Some(Instant::now())),
             uri,
             headers,
             snapshot,
             stats: stats.clone(),
         });
-        let mut stream = Box::pin(plan.ordered(span.clone()));
+        let mut stream = Box::pin(plan.clone().ordered(span.clone()));
         let first = stream
             .next()
             .await
             .ok_or_else(|| anyhow::anyhow!("empty transfer"))??;
+        let sharing = self.share_policy.map(|policy| Sharing {
+            allowed: Arc::new((policy(&meta).is_some() && first.shareable).into()),
+            plan,
+        });
+        let gate = sharing.clone();
         let output = futures_util::stream::once(async move { Ok(first) })
             .chain(stream)
-            .map(|data| data.map(|segment| Frame::data(segment.bytes)));
+            .map(move |data| {
+                data.map(|segment| {
+                    if !segment.shareable
+                        && let Some(gate) = &gate
+                    {
+                        gate.allowed.store(false, Relaxed);
+                    }
+                    Frame::data(segment.bytes)
+                })
+            });
         let mut response = Response::new(StreamBody::new(output).boxed_unsync());
         for name in [
             "content-range",
@@ -321,6 +393,9 @@ impl Engine {
         meta.insert(CONTENT_LENGTH, (span.end - span.start).into());
         meta.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         *response.headers_mut() = meta;
+        if let Some(sharing) = sharing {
+            response.extensions_mut().insert(sharing);
+        }
         response.extensions_mut().insert(stats);
         Ok(response)
     }

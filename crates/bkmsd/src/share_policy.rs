@@ -16,7 +16,9 @@ fn request_key<B>(req: &Request<B>, probed: bool) -> Option<String> {
         return None;
     }
     let mut key = req.uri().to_string();
-    for (name, value) in req.headers() {
+    let mut headers: Vec<_> = req.headers().iter().collect();
+    headers.sort_by_key(|(name, _)| name.as_str());
+    for (name, value) in headers {
         let value = value.to_str().ok()?;
         match name.as_str() {
             "connection"

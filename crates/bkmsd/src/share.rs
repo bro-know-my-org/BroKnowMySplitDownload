@@ -14,7 +14,7 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
     task::spawn_blocking,
 };
@@ -33,6 +33,7 @@ struct Spool {
     len: u64,
     demand: watch::Sender<u64>,
     _reservation: OwnedSemaphorePermit,
+    private: Mutex<Option<(Bytes, Body)>>,
 }
 
 #[derive(Clone)]
@@ -40,6 +41,7 @@ enum State {
     Pending,
     Bypass,
     Ready(Arc<Spool>, u64),
+    Private(Arc<Spool>, u64, bkmsd_core::Sharing),
 }
 
 struct Flight {
@@ -87,8 +89,13 @@ impl Pool {
         };
         let (mut rx, original) = {
             let mut active = self.active.lock().unwrap();
-            if let Some(tx) = active.get(&key).filter(|tx| !tx.is_closed()) {
-                (tx.subscribe(), None)
+            // Subscribe first so a live writer cannot observe zero readers
+            // between the liveness check and registration.
+            if let Some(tx) = active.get(&key)
+                && let rx = tx.subscribe()
+                && tx.receiver_count() > 1
+            {
+                (rx, None)
             } else {
                 let (tx, rx) = watch::channel(State::Pending);
                 active.insert(key.clone(), tx.clone());
@@ -97,7 +104,7 @@ impl Pool {
                     key,
                     tx,
                 };
-                let engine = engine.clone();
+                let engine = engine.clone().with_share_policy(share_policy::cacheable);
                 let uri = req.uri().clone();
                 let headers = req.headers().clone();
                 let (send, original) = oneshot::channel();
@@ -116,7 +123,7 @@ impl Pool {
             }
         };
         let state = rx.wait_for(|s| !matches!(s, State::Pending)).await?.clone();
-        if let State::Ready(spool, _) = state {
+        if let State::Ready(spool, _) | State::Private(spool, ..) = state {
             let counters = if original.is_none() {
                 self.reporter.0.clone()
             } else {
@@ -139,6 +146,13 @@ impl Flight {
         original: oneshot::Sender<Response<Body>>,
     ) -> Result<()> {
         let reserved = share_policy::length(&res).and_then(|len| {
+            if res
+                .extensions()
+                .get::<bkmsd_core::DeclaredTrailers>()
+                .is_some()
+            {
+                return None;
+            }
             let units = u32::try_from(len.div_ceil(1 << 20)).ok()?;
             Some((
                 len,
@@ -149,7 +163,11 @@ impl Flight {
                     .ok()?,
             ))
         });
-        let Some((len, permit)) = reserved else {
+        let Some((len, permit)) = reserved.filter(|_| {
+            res.extensions()
+                .get::<bkmsd_core::Sharing>()
+                .is_none_or(|gate| gate.allowed())
+        }) else {
             let _ = original.send(res);
             self.tx.send_replace(State::Bypass);
             return Ok(());
@@ -161,7 +179,7 @@ impl Flight {
             std::io::Result::Ok((file, writer))
         })
         .await??;
-        let mut writer = File::from_std(writer);
+        let mut writer = writer;
         let (parts, mut body) = res.into_parts();
         let (demand, mut requested) = watch::channel(0);
         let spool = Arc::new(Spool {
@@ -170,6 +188,7 @@ impl Flight {
             len,
             demand,
             _reservation: permit,
+            private: Mutex::new(None),
         });
         let mut end = 0;
         loop {
@@ -182,9 +201,26 @@ impl Flight {
                 .into_data()
                 .map_err(|_| anyhow::anyhow!("unexpected trailers"))?;
             ensure!(data.len() as u64 <= len - end, "oversized shared response");
-            writer.write_all(&data).await?;
-            writer.flush().await?;
+            if let Some(gate) = parts.extensions.get::<bkmsd_core::Sharing>()
+                && !gate.allowed()
+            {
+                // One reader owns the original suffix. Others resume at the
+                // same validated offset without sharing or replaying bytes.
+                self.unregister();
+                *spool.private.lock().unwrap() = Some((data, body));
+                self.tx
+                    .send_replace(State::Private(spool, end, gate.clone()));
+                return Ok(());
+            }
             end += data.len() as u64;
+            let hold = spool.clone();
+            writer = spawn_blocking(move || {
+                use std::io::Write;
+                let _hold = hold;
+                writer.write_all(&data)?;
+                Ok::<_, std::io::Error>(writer)
+            })
+            .await??;
             if end < len {
                 self.tx.send_replace(State::Ready(spool.clone(), end));
             } else {
@@ -211,8 +247,23 @@ impl Spool {
         let stream = async_stream::try_stream! {
             let mut pos = 0;
             while pos < self.len {
-                let end = match rx.wait_for(|s| matches!(s, State::Ready(_, end) if *end > pos)).await.map(|s| s.clone())? {
+                let state = rx.wait_for(|s| matches!(s, State::Ready(_, end) if *end > pos) || matches!(s, State::Private(..))).await.map(|s| s.clone())?;
+                let end = match state {
                     State::Ready(_, end) => end,
+                    State::Private(_, end, _) if pos < end => end,
+                    State::Private(_, end, gate) => {
+                        let original = self.private.lock().unwrap().take();
+                        let mut body = if let Some((first, body)) = original {
+                            yield Frame::data(first);
+                            body
+                        } else {
+                            gate.private_suffix(end)
+                        };
+                        while let Some(frame) = body.frame().await {
+                            yield frame?;
+                        }
+                        break;
+                    }
                     _ => unreachable!(),
                 };
                 while pos < end {
