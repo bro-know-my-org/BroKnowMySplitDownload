@@ -90,6 +90,9 @@ def main(dist):
         unpack(package, root)
         exe = root / ("bkmsd.exe" if windows else "bkmsd")
         config = root / "bkmsd.example.toml"
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            original = Path(__file__).resolve().parents[1] / name
+            require((root / name).read_bytes() == original.read_bytes(), f"Incorrect {name}")
         for path in [exe, config, root / "INSTALL.md", *(root / "packaging" / s for s in services)]:
             require(path.is_file(), f"Missing {path}")
         require(windows or os.access(exe, os.X_OK), f"Not executable: {exe}")

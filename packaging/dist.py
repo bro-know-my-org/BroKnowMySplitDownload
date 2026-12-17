@@ -27,6 +27,8 @@ def manifest(binary):
     yield binary.name, binary, 0o755
     yield "bkmsd.example.toml", ROOT / "bkmsd.example.toml", 0o644
     yield "INSTALL.md", ROOT / "packaging/INSTALL.md", 0o644
+    for license_name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        yield license_name, ROOT / license_name, 0o644
     folder, *files = SERVICES[sys.platform]
     for name in ["README.md", *files]:
         path = Path("packaging", folder, name)
