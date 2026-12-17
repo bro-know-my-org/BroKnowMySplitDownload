@@ -285,6 +285,7 @@ async fn main() -> Result<()> {
     }
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let pruning = matches!(cli.command, Command::CachePrune { .. });
     let serving = matches!(
         cli.command,
         Command::Serve { check: false, .. } | Command::Forward { check: false, .. }
@@ -330,6 +331,10 @@ async fn main() -> Result<()> {
         }
     };
     if !serving {
+        if pruning {
+            shutdown.send_replace(());
+            task.await?;
+        }
         bail!("{reason}");
     }
     shutdown.send_replace(());
@@ -360,7 +365,7 @@ async fn execute(
     reporter: &telemetry::Reporter,
 ) -> Result<()> {
     match command {
-        Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib).await,
+        Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib, stop).await,
         Command::Download {
             url,
             output,

@@ -8,10 +8,17 @@ use std::{
     time::SystemTime,
 };
 
-pub async fn prune(dir: PathBuf, max_mib: u64) -> Result<()> {
-    let report =
-        tokio::task::spawn_blocking(move || evict(&dir, max_mib.saturating_mul(1 << 20))).await??;
-    println!("{report}");
+pub async fn prune(dir: PathBuf, max_mib: u64, stop: crate::lifecycle::Shutdown) -> Result<()> {
+    let signal = stop.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        evict(&dir, max_mib.saturating_mul(1 << 20), || {
+            stop.has_changed().unwrap_or(true)
+        })
+    })
+    .await??;
+    if !report.is_null() && !signal.has_changed().unwrap_or(true) {
+        println!("{report}");
+    }
     Ok(())
 }
 
@@ -37,13 +44,16 @@ fn snapshot(base: &Path) -> Result<(Option<SystemTime>, u64, Vec<PathBuf>)> {
     Ok((newest, size, files))
 }
 
-fn evict(dir: &Path, limit: u64) -> Result<serde_json::Value> {
+fn evict(dir: &Path, limit: u64, cancelled: impl Fn() -> bool) -> Result<serde_json::Value> {
     anyhow::ensure!(
         fs::symlink_metadata(dir)?.is_dir(),
         "expected cache directory"
     );
     let mut groups = BTreeSet::new();
     for entry in fs::read_dir(dir)? {
+        if cancelled() {
+            return Ok(serde_json::Value::Null);
+        }
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -64,11 +74,17 @@ fn evict(dir: &Path, limit: u64) -> Result<serde_json::Value> {
     let mut queue = BinaryHeap::new();
     let (mut remaining_bytes, mut freed_bytes, mut skipped_locked) = (0u64, 0u64, 0u64);
     for base in groups {
+        if cancelled() {
+            return Ok(serde_json::Value::Null);
+        }
         let (time, size, _) = snapshot(&base)?;
         remaining_bytes += size;
         queue.push(Reverse((time, base, size)));
     }
-    while remaining_bytes > limit {
+    while limit == 0 || remaining_bytes > limit {
+        if cancelled() {
+            return Ok(serde_json::Value::Null);
+        }
         let Some(Reverse((time, base, size))) = queue.pop() else {
             break;
         };
@@ -93,7 +109,7 @@ fn evict(dir: &Path, limit: u64) -> Result<serde_json::Value> {
             queue.push(Reverse((current, base, bytes)));
             continue;
         }
-        if remaining_bytes <= limit {
+        if limit != 0 && remaining_bytes <= limit {
             break;
         }
         for file in files {
@@ -112,6 +128,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_limit_removes_empty_files_unless_cancelled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a".repeat(64));
+        let lock = path.with_extension("lock");
+        File::create(&lock)?;
+        File::create(&path)?;
+        assert!(evict(dir.path(), 0, || true)?.is_null());
+        assert!(path.exists());
+        evict(dir.path(), 0, || false)?;
+        assert!(!path.exists() && lock.exists());
+        Ok(())
+    }
+
+    #[test]
     fn removes_oldest_group_first() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let old = dir.path().join("b".repeat(64));
@@ -124,7 +154,7 @@ mod tests {
             .write(true)
             .open(&old)?
             .set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))?;
-        assert_eq!(evict(dir.path(), 4)?["remaining_bytes"], 4);
+        assert_eq!(evict(dir.path(), 4, || false)?["remaining_bytes"], 4);
         assert!(!old.exists() && new.exists());
         Ok(())
     }
@@ -145,7 +175,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&other, &partial)?;
         assert_eq!(
-            evict(dir.path(), 0)?,
+            evict(dir.path(), 0, || false)?,
             serde_json::json!({"freed_bytes":5,"remaining_bytes":4,"skipped_locked":1})
         );
         assert!(active.exists() && other.exists() && partial.with_extension("lock").exists());
