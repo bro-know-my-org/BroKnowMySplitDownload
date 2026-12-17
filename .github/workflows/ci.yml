@@ -4,6 +4,7 @@ permissions:
   contents: read
 jobs:
   targets:
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     outputs:
       include: ${{ steps.matrix.outputs.include }}
@@ -20,6 +21,7 @@ jobs:
           fi
 
   test:
+    timeout-minutes: 60
     needs: targets
     strategy:
       fail-fast: false
@@ -95,6 +97,7 @@ jobs:
           compression-level: 0
 
   distribution:
+    timeout-minutes: 20
     needs: test
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
