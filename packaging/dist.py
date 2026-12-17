@@ -3,6 +3,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,8 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+
+from verify_binary import verify_binary
 
 ROOT = Path(__file__).resolve().parents[1]
 # Explicit list: never distribute local configuration, certificates or logs.
@@ -53,18 +56,33 @@ def bundle(archive, stem, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "target/dist")
-    parser.add_argument("--release-dir", type=Path, default=ROOT / "target/release")
+    targets = json.loads((ROOT / "packaging/targets.json").read_text(encoding="utf-8"))
+    parser.add_argument("--target", choices=[item["target"] for item in targets],
+                        help="Rust target built with cargo --target, executable on this machine")
+    parser.add_argument("--release-dir", type=Path)
     args = parser.parse_args()
     if sys.platform not in SERVICES:
         parser.error("unsupported host platform")
-    binary = args.release_dir.resolve() / ("bkmsd.exe" if sys.platform == "win32" else "bkmsd")
+    if args.target:
+        target = args.target
+        default_dir = ROOT / "target" / target / "release"
+    else:
+        rustc = subprocess.check_output(["rustc", "-vV"], text=True, timeout=15)
+        target = next(line[6:] for line in rustc.splitlines() if line.startswith("host: "))
+        default_dir = ROOT / "target/release"
+    platform = {"win32": "-windows-", "linux": "-linux-", "darwin": "-apple-"}[sys.platform]
+    if platform not in target:
+        parser.error("target OS must match the packaging runner")
+    binary = (args.release_dir or default_dir).resolve() / ("bkmsd.exe" if sys.platform == "win32" else "bkmsd")
+    try:
+        verify_binary(binary, target)
+    except ValueError as error:
+        parser.error(str(error))
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     actual = subprocess.check_output([binary, "--version"], text=True, timeout=10).strip()
     if actual != f"bkmsd {version}":
         parser.error(f"unexpected binary version: {actual}")
-    rustc = subprocess.check_output(["rustc", "-vV"], text=True, timeout=15)
-    host = next(line[6:] for line in rustc.splitlines() if line.startswith("host: "))
-    stem = f"bkmsd-{version}-{host}"
+    stem = f"bkmsd-{version}-{target}"
     name = stem + (".zip" if sys.platform == "win32" else ".tar.gz")
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out) as staging:
