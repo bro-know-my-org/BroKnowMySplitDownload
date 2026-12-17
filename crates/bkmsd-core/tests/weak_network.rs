@@ -5,7 +5,7 @@ use http::HeaderMap;
 use http_body_util::BodyExt;
 use std::{sync::atomic::Ordering::Relaxed, time::Duration};
 use support::{Fault, Origin, content};
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 
 const LEN: usize = 256 * 1024;
 
@@ -53,6 +53,7 @@ async fn check(fault: Fault, expected: &[usize], succeeds: bool) {
     }
 
     let records = origin.records();
+    origin.finish().await;
     assert_eq!(records.len(), 1 + expected.len(), "{records:?}");
     assert_eq!(records[0].range.as_deref(), Some("bytes=0-0"));
     assert_eq!(records[0].sent, 1);
@@ -65,6 +66,9 @@ async fn check(fault: Fault, expected: &[usize], succeeds: bool) {
     }
     assert_eq!(stats.requests.load(Relaxed), records.len() as u64);
     if matches!(fault, Fault::Unavailable { .. }) {
+        if succeeds {
+            assert!(records[2].at - records[1].at >= Duration::from_secs(2));
+        }
         assert_eq!(
             stats.rate_limits.load(Relaxed),
             if succeeds { 1 } else { 3 }
@@ -99,9 +103,7 @@ async fn transient_status_honors_retry_after() {
             status,
             persistent: false,
         };
-        let start = Instant::now();
         check(fault, &[0, LEN], true).await;
-        assert!(start.elapsed() >= Duration::from_secs(1));
     }
 }
 

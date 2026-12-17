@@ -99,7 +99,16 @@ fn verify(origin: &Origin, reader: Reader, received: usize, progressive: bool) -
     spans.sort_unstable();
     let mut covered = 0;
     for (start, end, sent) in spans {
-        assert_eq!(start, covered, "gap, overlap or replay at {start}");
+        // Only the fixed window can have several speculative requests in
+        // flight at cancellation. Some may never arrive at the origin.
+        if matches!(reader, Reader::Cancel) && !progressive && covered >= received {
+            assert!(start >= covered && start.is_multiple_of(PART) && end < WINDOW);
+        } else {
+            assert_eq!(start, covered, "gap, overlap or replay at {start}");
+        }
+        if matches!(reader, Reader::Cancel) && progressive {
+            assert!(end < 256 * 1024 + 2 * PART);
+        }
         assert!(start <= end && end < LEN);
         let size = end - start + 1;
         if !progressive {

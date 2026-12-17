@@ -1,10 +1,10 @@
 mod support;
 
-use bkmsd_core::{Config, Engine};
+use bkmsd_core::{Config, Engine, Stats};
 use http::{HeaderMap, StatusCode, header::RANGE};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{sync::atomic::Ordering::Relaxed, time::Duration};
 use support::{Fault, Origin, content};
 use tokio::time::{sleep, timeout};
 
@@ -93,12 +93,14 @@ async fn rejects_changed_validator_and_misaligned_range() {
         let origin = Origin::start(3 * SEG, fault).await;
         let client = engine(SEG, 2, 2);
         timeout(LIMIT, async {
-            if let Ok(response) = client
+            let err = client
                 .get(origin.url.parse().unwrap(), HeaderMap::new())
                 .await
-            {
-                assert!(response.into_body().collect().await.is_err());
-            }
+                .expect_err("invalid first segment returned headers");
+            assert_eq!(
+                err.to_string(),
+                "invalid segment metadata or changed representation"
+            );
         })
         .await
         .unwrap();
@@ -122,18 +124,14 @@ async fn ignored_probe_reuses_the_200_body() {
 #[tokio::test]
 async fn slow_head_keeps_output_ordered() {
     let len = 5 * SEG + 7;
-    let origin = Origin::start(len, Fault::SlowHead(Duration::from_millis(500))).await;
+    let origin = Origin::start(len, Fault::HoldHead).await;
     let client = engine(SEG, 3, 3);
     let observe = async {
+        origin.gate.ready.notified().await;
         loop {
             let records = origin.records();
             if records.iter().any(|r| r.sent == SEG) {
-                let head = format!("bytes=0-{}", SEG - 1);
-                assert!(
-                    records
-                        .iter()
-                        .any(|r| r.range.as_ref() == Some(&head) && r.sent == 0)
-                );
+                origin.gate.release.notify_one();
                 assert!(records.len() <= 4);
                 break;
             }
@@ -146,17 +144,41 @@ async fn slow_head_keeps_output_ordered() {
 }
 
 #[tokio::test]
-async fn paused_reader_bounds_prefetch_and_drop_stops_requests() {
+async fn paused_reader_bounds_prefetch() {
     let client = engine(SEG, 2, 2);
     let origin = Origin::start(32 * SEG, Fault::None).await;
-    let mut body = timeout(
+    timeout(LIMIT, async {
+        let response = client
+            .get(origin.url.parse().unwrap(), HeaderMap::new())
+            .await
+            .unwrap();
+        let stats = response.extensions().get::<Stats>().unwrap().clone();
+        let mut body = response.into_body();
+        body.frame().await.unwrap().unwrap();
+        while stats.upstream_bytes.load(Relaxed) < (2 * SEG + 1) as u64 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(stats.requests.load(Relaxed), 3);
+        assert_eq!(stats.upstream_bytes.load(Relaxed), (2 * SEG + 1) as u64);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn drop_stops_requests() {
+    let client = engine(SEG, 2, 2);
+    let origin = Origin::start(32 * SEG, Fault::HoldSecond).await;
+    let response = timeout(
         LIMIT,
         client.get(origin.url.parse().unwrap(), HeaderMap::new()),
     )
     .await
     .unwrap()
-    .unwrap()
-    .into_body();
+    .unwrap();
+    let stats = response.extensions().get::<Stats>().unwrap().clone();
+    let mut body = response.into_body();
     let first = timeout(LIMIT, body.frame())
         .await
         .unwrap()
@@ -165,14 +187,15 @@ async fn paused_reader_bounds_prefetch_and_drop_stops_requests() {
         .into_data()
         .unwrap();
     assert!(!first.is_empty());
-    sleep(Duration::from_millis(150)).await;
-    let paused = origin.records();
-    assert!(paused.len() <= 4, "{paused:?}");
-    assert!(paused.iter().map(|r| r.sent).sum::<usize>() <= 1 + first.len() + 2 * SEG);
+    timeout(LIMIT, origin.gate.ready.notified()).await.unwrap();
+    assert_eq!(stats.requests.load(Relaxed), 3);
     drop(body);
     drop(first);
-    sleep(Duration::from_millis(150)).await;
-    assert_eq!(origin.records().len(), paused.len());
+    timeout(LIMIT, origin.gate.release.notified())
+        .await
+        .unwrap();
+    assert_eq!(stats.requests.load(Relaxed), 3);
+    origin.finish().await;
     let next = Origin::start(3 * SEG, Fault::None).await;
     assert_eq!(&full(&client, &next).await[..], content(3 * SEG));
 }
@@ -226,16 +249,20 @@ async fn empty_and_single_byte_objects() {
 async fn framing_timeout_does_not_replay_a_full_segment() {
     let origin = Origin::start(SEG, Fault::DelayedEnd(Duration::from_secs(30))).await;
     let client = engine(SEG, 1, 1);
+    let started = tokio::time::Instant::now();
     timeout(LIMIT, async {
-        if let Ok(response) = client
+        let err = client
             .get(origin.url.parse().unwrap(), HeaderMap::new())
             .await
-        {
-            assert!(response.into_body().collect().await.is_err());
-        }
+            .expect_err("invalid first segment returned headers");
+        assert_eq!(
+            err.to_string(),
+            "incomplete HTTP framing after full payload"
+        );
     })
     .await
     .expect("missing final chunk must time out");
+    assert!(started.elapsed() >= Duration::from_secs(5));
     let records = origin.records();
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].range.as_deref(), Some("bytes=0-0"));
@@ -244,8 +271,12 @@ async fn framing_timeout_does_not_replay_a_full_segment() {
 
 #[tokio::test]
 async fn weak_etag_fallback_accounts_for_the_probe() {
-    use bkmsd_core::Stats;
-    use std::sync::atomic::Ordering::Relaxed;
+    timeout(LIMIT, weak_etag_fallback_accounts_for_the_probe_case())
+        .await
+        .unwrap();
+}
+
+async fn weak_etag_fallback_accounts_for_the_probe_case() {
     let origin = Origin::start(SEG, Fault::WeakTag).await;
     let response = engine(SEG, 2, 2)
         .get(origin.url.parse().unwrap(), HeaderMap::new())
@@ -269,6 +300,15 @@ async fn weak_etag_fallback_accounts_for_the_probe() {
 
 #[tokio::test]
 async fn progressive_range_starts_small_and_only_grows_on_demand() {
+    timeout(
+        LIMIT,
+        progressive_range_starts_small_and_only_grows_on_demand_case(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn progressive_range_starts_small_and_only_grows_on_demand_case() {
     let start = 137;
     let len = 16 * SEG + start;
     let origin = Origin::start(len, Fault::None).await;
@@ -287,21 +327,20 @@ async fn progressive_range_starts_small_and_only_grows_on_demand() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let stats = response.extensions().get::<Stats>().unwrap().clone();
     let mut body = response.into_body();
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(first.len(), SEG);
-    // Wait for the second worker to finish without polling another frame.
-    timeout(LIMIT, async {
-        while origin.records().iter().map(|r| r.sent).sum::<usize>() < 5 * SEG + 1 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(origin.records().len(), 3);
+    // Wait for the client to read both initial ranges without polling another frame.
+    while stats.upstream_bytes.load(Relaxed) < (5 * SEG + 1) as u64 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(stats.requests.load(Relaxed), 3);
+    assert_eq!(stats.peak_width.load(Relaxed), 2);
     let expected = content(len);
     assert_eq!(&first[..], &expected[start..start + SEG]);
     let tail = body.collect().await.unwrap().to_bytes();
+    assert!(stats.peak_width.load(Relaxed) > 2);
     assert_eq!(&tail[..], &expected[start + SEG..]);
     assert_eq!(
         origin.records().iter().map(|r| r.sent).sum::<usize>(),

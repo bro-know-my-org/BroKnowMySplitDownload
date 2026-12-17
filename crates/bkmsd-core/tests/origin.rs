@@ -96,16 +96,21 @@ async fn validator_changes_after_probe() {
     assert!(fetch(&origin, "0-7").await.0.contains("ETag: \"v2\""));
 }
 
-const DELAY: Duration = Duration::from_millis(250);
+const LIMIT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(50);
 
 #[tokio::test]
 async fn slow_first_slice_allows_later_slice_to_finish() {
-    let origin = Origin::start(8, Fault::SlowHead(DELAY)).await;
+    let origin = Origin::start(8, Fault::HoldHead).await;
     let mut first = request(&origin, "0-3").await;
+    timeout(LIMIT, origin.gate.ready.notified()).await.unwrap();
     assert!(timeout(QUIET, first.fill_buf()).await.is_err());
-    assert_eq!(fetch(&origin, "4-7").await.1, content(8)[4..]);
+    assert_eq!(
+        timeout(LIMIT, fetch(&origin, "4-7")).await.unwrap().1,
+        content(8)[4..]
+    );
     assert_eq!(origin.records()[0].sent, 0);
+    origin.gate.release.notify_one();
     headers(&mut first).await;
     let mut body = Vec::new();
     first.read_to_end(&mut body).await.unwrap();
@@ -114,7 +119,7 @@ async fn slow_first_slice_allows_later_slice_to_finish() {
 
 #[tokio::test]
 async fn payload_precedes_delayed_zero_chunk() {
-    let origin = Origin::start(8, Fault::DelayedEnd(DELAY)).await;
+    let origin = Origin::start(8, Fault::HoldEnd).await;
     let mut reader = request(&origin, "0-7").await;
     assert!(
         headers(&mut reader)
@@ -122,13 +127,20 @@ async fn payload_precedes_delayed_zero_chunk() {
             .contains("Transfer-Encoding: chunked")
     );
     let mut frame = [0; 13];
-    reader.read_exact(&mut frame).await.unwrap();
+    timeout(LIMIT, reader.read_exact(&mut frame))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(&frame[..3], b"8\r\n");
     assert_eq!(frame[3..11], content(8));
     assert_eq!(&frame[11..], b"\r\n");
     assert!(timeout(QUIET, reader.fill_buf()).await.is_err());
+    origin.gate.release.notify_one();
     let mut end = Vec::new();
-    reader.read_to_end(&mut end).await.unwrap();
+    timeout(LIMIT, reader.read_to_end(&mut end))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(end, b"0\r\n\r\n");
     assert_eq!(origin.records()[0].sent, 8);
 }

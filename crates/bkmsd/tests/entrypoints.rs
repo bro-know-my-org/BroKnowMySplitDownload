@@ -104,13 +104,15 @@ async fn forward_rejects_wildcard_bind() {
     let mut cmd = cli();
     cmd.args(["forward", "--listen", "0.0.0.0:0"]);
     let result = timeout(LIMIT, cmd.output()).await.unwrap().unwrap();
-    assert!(!result.status.success());
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("proxy requires a loopback address"));
 }
 
 #[tokio::test]
 async fn concurrent_downloads_share_cache_and_require_digest() {
     timeout(LIMIT, async {
-        let origin = Origin::start(LEN, Fault::SlowHead(Duration::from_millis(150))).await;
+        let origin = Origin::start(LEN, Fault::DelayedEnd(Duration::from_millis(150))).await;
         let dir = tempfile::tempdir().unwrap();
         let hash = format!("{:x}", Sha256::digest(content(LEN)));
         let download = |path: &str| {
@@ -126,7 +128,7 @@ async fn concurrent_downloads_share_cache_and_require_digest() {
             cmd
         };
         let missing = download("missing").output().await.unwrap();
-        assert!(!missing.status.success());
+        assert_eq!(missing.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&missing.stderr).contains("sha256"));
         assert!(origin.records().is_empty());
 

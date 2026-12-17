@@ -69,11 +69,7 @@ enum Case {
 }
 
 async fn overlapping_gets(case: Case) {
-    let fault = match case {
-        Case::DelayedEnd => Fault::DelayedEnd(Duration::from_millis(60)),
-        _ => Fault::SlowHead(Duration::from_millis(150)),
-    };
-    let origin = Origin::start(LEN, fault).await;
+    let origin = Origin::start(LEN, Fault::DelayedEnd(Duration::from_millis(60))).await;
     let dir = tempfile::tempdir().unwrap();
     let expected = content(LEN);
     let mut proxy = Command::new(env!("CARGO_BIN_EXE_bkmsd"))
@@ -84,6 +80,8 @@ async fn overlapping_gets(case: Case) {
             "--segment-size",
             "128KiB",
             "serve",
+            "-c",
+            "4",
             "--listen",
             "127.0.0.1:0",
             "--upstream",
@@ -116,9 +114,23 @@ async fn overlapping_gets(case: Case) {
         tokio::join!(get(addr), get(addr))
     };
     if matches!(case, Case::DropAll) {
+        let at_drop = origin.records().len();
         drop((paused, survivor));
         wait_empty(dir.path()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let settled = origin.records();
+        // Allow one window already dispatched before the disconnect.
+        assert!(settled.len() <= at_drop + 4);
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let records = origin.records();
+        assert_eq!(records.len(), settled.len());
+        assert!(records.iter().zip(&settled).all(|(a, b)| a.sent == b.sent));
+        let ranges: std::collections::HashSet<_> = records
+            .iter()
+            .filter_map(|r| r.range.as_deref())
+            .filter(|r| *r != "bytes=0-0")
+            .collect();
+        assert!(ranges.len() < LEN / SEGMENT);
         assert!(records.iter().map(|r| r.sent).sum::<usize>() < LEN);
         assert_eq!(
             records
@@ -136,6 +148,11 @@ async fn overlapping_gets(case: Case) {
     } else {
         // Leave one socket unread until its peer has received the entire object.
         check_body(survivor, &expected).await;
+        if matches!(case, Case::Pause) {
+            assert_fetches(&origin, 1);
+            check_body(get(addr).await, &expected).await;
+            assert_fetches(&origin, 2);
+        }
         check_body(paused, &expected).await;
     }
     wait_empty(dir.path()).await;
@@ -144,15 +161,20 @@ async fn overlapping_gets(case: Case) {
     } else {
         1
     };
-    assert_fetches(&origin, count);
-    check_body(get(addr).await, &expected).await;
+    if !matches!(case, Case::Pause) {
+        assert_fetches(&origin, count);
+        check_body(get(addr).await, &expected).await;
+    }
     assert_fetches(&origin, count + 1);
     if matches!(case, Case::Pause | Case::OverBudget) {
         loop {
             let line = lines.next_line().await.unwrap().unwrap();
             let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
-            if snapshot["upstream_bytes"] == (count + 1) * (LEN + 1) {
-                assert_eq!(snapshot["shared_bytes"], if count == 1 { LEN } else { 0 });
+            let upstream = snapshot["upstream_bytes"].as_u64().unwrap() as usize;
+            let shared = snapshot["shared_bytes"].as_u64().unwrap() as usize;
+            let expected = ((count + 1) * (LEN + 1), if count == 1 { LEN } else { 0 });
+            assert!(upstream <= expected.0 && shared <= expected.1);
+            if (upstream, shared) == expected {
                 break;
             }
         }

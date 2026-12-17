@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
     time::{Instant, sleep, sleep_until},
@@ -25,7 +25,9 @@ pub enum Fault {
     WeakTag,
     BadRange,
     ChangeEtag,
-    SlowHead(Duration),
+    HoldHead,
+    HoldEnd,
+    HoldSecond,
     DelayedEnd(Duration),
     WeakNetwork(u32),
 }
@@ -36,6 +38,7 @@ pub struct Record {
     pub if_match: Option<String>,
     pub accept_encoding: Option<String>,
     pub sent: usize,
+    pub at: Instant,
 }
 
 type Log = Arc<Mutex<Vec<Record>>>;
@@ -61,7 +64,14 @@ impl Drop for Connection {
     }
 }
 
+#[derive(Default)]
+pub struct Gate {
+    pub ready: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
 pub struct Origin {
+    pub gate: Arc<Gate>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     meter: Arc<Mutex<Meter>>,
     pub url: String,
     log: Log,
@@ -88,6 +98,9 @@ impl Origin {
         let url = format!("http://{}/object", listener.local_addr().unwrap());
         let log = Log::default();
         let requests = log.clone();
+        let gate = Arc::<Gate>::default();
+        let signals = gate.clone();
+        let (stop, mut done) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -100,9 +113,13 @@ impl Origin {
                             meter.active += 1;
                             meter.peak = meter.peak.max(meter.active);
                         }
-                        connections.spawn(respond(stream, len, fault, requests.clone(), rate, connection));
+                        connections.spawn(respond(stream, len, fault, requests.clone(), rate, connection, signals.clone()));
                     }
-                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                    Some(result) = connections.join_next(), if !connections.is_empty() => check(result),
+                    _ = &mut done => {
+                        while let Some(result) = connections.try_join_next() {check(result);}
+                        break;
+                    }
                 }
             }
         });
@@ -111,7 +128,14 @@ impl Origin {
             log,
             server,
             meter,
+            gate,
+            stop: Some(stop),
         }
+    }
+
+    pub async fn finish(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        (&mut self.server).await.unwrap();
     }
 
     // Only call between completed batches, when no response is updating the log.
@@ -150,6 +174,19 @@ fn slice(header: &str, len: usize) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+fn check(result: Result<io::Result<()>, tokio::task::JoinError>) {
+    if let Err(e) = result.unwrap() {
+        use io::ErrorKind::*;
+        assert!(
+            matches!(
+                e.kind(),
+                BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
+            ),
+            "{e}"
+        );
+    }
+}
+
 async fn respond(
     socket: TcpStream,
     len: usize,
@@ -157,6 +194,7 @@ async fn respond(
     log: Log,
     rate: Option<Rate>,
     connection: Connection,
+    gate: Arc<Gate>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(socket);
     let mut lines = (&mut reader).lines();
@@ -198,6 +236,7 @@ async fn respond(
             if_match: field("if-match"),
             accept_encoding: field("accept-encoding"),
             sent: 0,
+            at: Instant::now(),
         });
         (records.len() - 1, attempt == 0, attempt)
     };
@@ -219,8 +258,9 @@ async fn respond(
     if let Fault::Unavailable { status, persistent } = fault
         && (first_data || persistent)
     {
+        let delay = if persistent { 1 } else { 2 };
         let reply = format!(
-            "HTTP/1.1 {status} Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 {status} Busy\r\nRetry-After: {delay}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         return socket.write_all(reply.as_bytes()).await;
     }
@@ -237,8 +277,19 @@ async fn respond(
         }
         _ => ("200 OK", 0..len, String::new()),
     };
-    if let (Fault::SlowHead(delay), 0) = (fault, span.start) {
-        sleep(delay).await;
+    if matches!(fault, Fault::HoldHead) && span.start == 0 {
+        gate.ready.notify_one();
+        gate.release.notified().await;
+    }
+    if matches!(fault, Fault::HoldSecond) && span.start != 0 {
+        gate.ready.notify_one();
+        match socket.read(&mut [0]).await {
+            Ok(0) => (),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => (),
+            other => panic!("expected client disconnect, got {other:?}"),
+        }
+        gate.release.notify_one();
+        return Ok(());
     }
     let version = if matches!(fault, Fault::ChangeEtag) {
         2
@@ -251,7 +302,7 @@ async fn respond(
         ""
     };
     let framing = match fault {
-        Fault::DelayedEnd(_) => "Transfer-Encoding: chunked".to_owned(),
+        Fault::DelayedEnd(_) | Fault::HoldEnd => "Transfer-Encoding: chunked".to_owned(),
         _ => format!("Content-Length: {}", span.len()),
     };
     let head = format!(
@@ -287,7 +338,7 @@ async fn respond(
             };
             sleep_until(deadline).await;
         }
-        if matches!(fault, Fault::DelayedEnd(_)) {
+        if matches!(fault, Fault::DelayedEnd(_) | Fault::HoldEnd) {
             socket
                 .write_all(format!("{:x}\r\n", block.len()).as_bytes())
                 .await?;
@@ -301,15 +352,19 @@ async fn respond(
             log.lock().unwrap()[index].sent += n;
             rest = &rest[n..];
         }
-        if matches!(fault, Fault::DelayedEnd(_)) {
+        if matches!(fault, Fault::DelayedEnd(_) | Fault::HoldEnd) {
             socket.write_all(b"\r\n").await?;
         }
     }
     if first_data && matches!(fault, Fault::StallOnce(_)) {
         std::future::pending::<()>().await;
     }
-    if let Fault::DelayedEnd(delay) = fault {
-        sleep(delay).await;
+    if matches!(fault, Fault::DelayedEnd(_) | Fault::HoldEnd) {
+        if let Fault::DelayedEnd(delay) = fault {
+            sleep(delay).await;
+        } else {
+            gate.release.notified().await;
+        }
         socket.write_all(b"0\r\n\r\n").await?;
     }
     socket.shutdown().await

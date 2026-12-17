@@ -85,7 +85,14 @@ async fn controlled_throughput() {
                 let limit = workers.min(16 * MIB / segment_size) as u64;
                 assert!((1..=limit).contains(&peak_width));
                 assert!((1..=peak_width).contains(&current_width));
-                if !progressive && !adaptive {
+                if progressive {
+                    assert_eq!(peak_width, limit);
+                    assert_eq!(width_changes > 0, limit > 2);
+                } else if adaptive {
+                    if width_changes == 0 {
+                        assert_eq!(peak_width, limit.min(2));
+                    }
+                } else {
                     assert_eq!(
                         (peak_width, current_width, width_changes),
                         (limit, limit, 0)
@@ -94,6 +101,9 @@ async fn controlled_throughput() {
             }
             let peak = origin.peak_connections();
             assert!((1..=workers.clamp(1, 8)).contains(&peak));
+            if workers > 1 && !progressive && !adaptive && matches!(rate, Rate::PerConnection(_)) {
+                assert!(peak >= 2);
+            }
             let mode = if workers == 0 {
                 assert_eq!(records.len(), 1);
                 assert_eq!(records[0].range, None);
