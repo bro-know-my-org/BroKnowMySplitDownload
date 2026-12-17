@@ -168,6 +168,8 @@ async fn killed_writer_keeps_only_committed_extents() {
             .unwrap();
         socket.read_exact(&mut [0; 4096]).await.unwrap();
         proxy.kill().await.unwrap();
+        let pending = dir.path().join("bkmsd-extents-v1/.pending-crash");
+        std::fs::write(&pending, b"partial").unwrap();
         let committed: usize = dir
             .path()
             .join("bkmsd-extents-v1")
@@ -180,6 +182,7 @@ async fn killed_writer_keeps_only_committed_extents() {
         assert!((1..LEN).contains(&committed));
         let before = origin.records().len();
         let (mut proxy, addr) = serve(&origin, dir.path()).await;
+        assert!(!pending.try_exists().unwrap());
         get(&addr, None, 0..LEN, &content(LEN)).await;
         let sent: usize = origin.records()[before..].iter().map(|r| r.sent).sum();
         assert_eq!(sent, LEN - committed + 1);
@@ -287,6 +290,7 @@ async fn older_warm_tail_survives_newer_prefix_eviction() {
             get(&addr, Some(&range), start..end, &expected).await;
         }
         get(&addr, None, 0..len, &expected).await;
+        assert_fetches(&origin, 3, 0..len);
         proxy.kill().await.unwrap();
         origin.take_records();
         let (mut proxy, addr) = serve_with_capacity(&origin, dir.path(), "1").await;

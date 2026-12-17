@@ -39,14 +39,18 @@ fn sample(proxy: &Child, dir: &Path, phase: &str) -> u64 {
 #[ignore = "Linux cache pressure and resource sampling"]
 async fn pressure() {
     let rounds = std::env::var("BKMSD_ROUNDS").map_or(8, |s| s.parse::<usize>().unwrap());
+    assert!(rounds > 0, "BKMSD_ROUNDS must be positive");
     let len = 16 * LEN;
     let expected = content(len);
     let origin = Origin::start(len, Fault::None).await;
     let dir = tempfile::tempdir().unwrap();
     #[cfg(not(feature = "heap-profile"))]
-    let (mut proxy, addr) = serve(&origin, dir.path()).await;
+    let startup = serve(&origin, dir.path());
     #[cfg(feature = "heap-profile")]
-    let (mut proxy, addr) = start_proxy(&origin, dir.path(), "8", &["--stats-secs", "1"]).await;
+    let startup = start_proxy(&origin, dir.path(), "8", &["--stats-secs", "1"]);
+    let (mut proxy, addr) = timeout(Duration::from_secs(10), startup)
+        .await
+        .expect("proxy startup timed out");
     #[cfg(feature = "heap-profile")]
     let mut samples = {
         let mut lines = BufReader::new(proxy.stderr.take().unwrap()).lines();

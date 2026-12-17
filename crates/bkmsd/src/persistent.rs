@@ -140,6 +140,13 @@ impl SegmentCache for Persistent {
                     }
                     Err(end) => {
                         let start = span.start;
+                        // Bound scratch space when a gap must be copied into a
+                        // partially cached segment. Whole misses stay zero-copy.
+                        let end = if start == original.start && end == original.end {
+                            end
+                        } else {
+                            end.min(start.saturating_add(1 << 20))
+                        };
                         let (bytes, allowed) = source.fetch_gap(start..end).await?;
                         shareable &= allowed;
                         if allowed && end > retain_from {
@@ -171,6 +178,9 @@ impl SegmentCache for Persistent {
                     break data;
                 }
                 span.start += data.len() as u64;
+                if assembled.is_empty() {
+                    assembled.reserve_exact(len);
+                }
                 assembled.extend_from_slice(&data);
                 if span.is_empty() {
                     break assembled.into();

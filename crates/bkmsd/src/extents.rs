@@ -150,19 +150,27 @@ impl Store {
     }
 
     fn evict(&mut self, incoming: u64, protected: Option<(&str, &Range<u64>)>) -> Result<()> {
+        let mut cursor = 0;
         while self.used > self.limit - incoming
             || self.oldest.len() + usize::from(incoming > 0) > MAX_FILES
         {
             // Prefer FIFO outside the current scan's tail. File count and
             // byte limits remain hard bounds even when every entry is protected.
-            let victim = self.oldest.values().find(|(key, start)| {
+            let victim = self.oldest.range(cursor..).find(|(_, (key, start))| {
                 protected.is_none_or(|(target, tail)| {
                     key != target || !tail.contains(start) || self.index[key][start].end > tail.end
                 })
             });
-            let (key, start) = victim
-                .unwrap_or_else(|| self.oldest.first_key_value().unwrap().1)
-                .clone();
+            let (key, start) = match victim {
+                Some((&id, entry)) => {
+                    cursor = id;
+                    entry.clone()
+                }
+                None => {
+                    cursor = u64::MAX;
+                    self.oldest.first_key_value().unwrap().1.clone()
+                }
+            };
             self.remove(&key, start)?;
         }
         Ok(())
