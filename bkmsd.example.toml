@@ -6,7 +6,7 @@ accelerate = true
 # adaptive = true
 concurrency = 4
 segment_size = "2 MiB"
-threshold = "16 MiB"
+threshold = "8 MiB"
 window_size = "16 MiB"
 
 [proxy]

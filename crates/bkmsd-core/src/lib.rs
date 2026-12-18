@@ -54,7 +54,7 @@ impl Default for Config {
             progressive: false,
             adaptive: false,
             concurrency: 4,
-            threshold: 16 << 20,
+            threshold: 8 << 20,
             segment_size: 2 * MIB,
             window_size: 16 * MIB,
         }
