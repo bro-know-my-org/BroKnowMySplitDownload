@@ -66,7 +66,8 @@ pub(super) fn validate(path: &Path) -> Result<()> {
         if ([System.IO.File]::GetAttributes($path) -band [System.IO.FileAttributes]::ReparsePoint) {
             throw 'CA path must not be a reparse point'
         }
-        $acl = Get-Acl -LiteralPath $path
+        $item = if ([IO.Directory]::Exists($path)) { [IO.DirectoryInfo]::new($path) } else { [IO.FileInfo]::new($path) }
+        $acl = $item.GetAccessControl()
         $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new(
             $acl.GetSecurityDescriptorBinaryForm(), 0)
         $trusted = @($user.Value, 'S-1-5-18', 'S-1-5-32-544')
@@ -102,11 +103,12 @@ mod tests {
             run(
                 &path,
                 r#"
-                $acl = Get-Acl -LiteralPath $path
+                $item = if ([IO.Directory]::Exists($path)) { [IO.DirectoryInfo]::new($path) } else { [IO.FileInfo]::new($path) }
+                $acl = $item.GetAccessControl()
                 $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
                 $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
                     $everyone, 'Read', 'Allow'))
-                Set-Acl -LiteralPath $path -AclObject $acl
+                $item.SetAccessControl($acl)
                 "#,
             )
             .unwrap();

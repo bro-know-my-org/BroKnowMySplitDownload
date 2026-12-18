@@ -333,6 +333,7 @@ impl LocalCa {
         let pair = KeyPair::generate()?;
         let mut leaf = CertificateParams::new(vec![authority.host().to_ascii_lowercase()])?;
         leaf.distinguished_name = DistinguishedName::new();
+        leaf.use_authority_key_identifier_extension = true;
         leaf.not_before = (now - Duration::minutes(5)).max(self.not_before);
         leaf.not_after = (leaf.not_before + Duration::days(7)).min(self.not_after);
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];

@@ -149,9 +149,11 @@ def check_dynamic_ca(binary, directory, port):
                 listen_port = int(line.rsplit(":", 1)[1])
 
                 def tunnel(host="localhost", cafile=cert):
+                    context = ssl.create_default_context(cafile=cafile)
+                    context.verify_flags |= ssl.VERIFY_X509_STRICT
                     client = http.client.HTTPSConnection(
                         "127.0.0.1", listen_port, timeout=10,
-                        context=ssl.create_default_context(cafile=cafile))
+                        context=context)
                     client.set_tunnel(host, port)
                     return closing(client)
 
