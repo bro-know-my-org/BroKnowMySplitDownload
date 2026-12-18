@@ -91,7 +91,9 @@ try {
         Assert-Equal $definition.Triggers.Item.UserId $sid
         $action = $definition.Actions.Item
         Assert-Equal $action.Path $exe
-        Assert-Equal $action.Arguments ('--config "{0}" {1}' -f $config, $mode)
+        $expectedArguments = '--config "{0}" {1}' -f $config, $mode
+        if ($mode -eq 'forward') { $expectedArguments += ' --no-prompt' }
+        Assert-Equal $action.Arguments $expectedArguments
         Assert-Equal $action.WorkingDirectory $configDir
 
         & $scriptPath start @options

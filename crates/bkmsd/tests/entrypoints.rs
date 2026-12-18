@@ -62,7 +62,7 @@ async fn forward_accelerates_absolute_http_and_tunnels_early_bytes() {
     timeout(LIMIT, async {
         let origin = Origin::start(LEN, Fault::None).await;
         let mut proxy = cli()
-            .args(["forward", "--listen", "127.0.0.1:0"])
+            .args(["forward", "--tunnel-only", "--listen", "127.0.0.1:0"])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -102,7 +102,7 @@ async fn forward_accelerates_absolute_http_and_tunnels_early_bytes() {
 #[tokio::test]
 async fn forward_rejects_wildcard_bind() {
     let mut cmd = cli();
-    cmd.args(["forward", "--listen", "0.0.0.0:0"]);
+    cmd.args(["forward", "--tunnel-only", "--listen", "0.0.0.0:0"]);
     let result = timeout(LIMIT, cmd.output()).await.unwrap().unwrap();
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());

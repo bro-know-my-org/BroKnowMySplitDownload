@@ -22,7 +22,7 @@ upstream = "https://example.org"
 # Aggregate proxy counters on stderr, in seconds. Zero disables reporting.
 # stats_secs = 30
 
-# Only used by the forward subcommand. CONNECT tunnels are opaque by default.
+# Only used by the forward subcommand. Without explicit TLS settings, reuse the user’s verified CA choice.
 [forward]
 listen = "127.0.0.1:8899"
 stats_secs = 0
@@ -30,3 +30,8 @@ stats_secs = 0
 # tls_origin = "downloads.example.org:443"
 # tls_cert = "certs/server.pem"
 # tls_key = "certs/server.key"
+
+# Alternative to tls_origin/tls_cert/tls_key. Use a private directory.
+# Trust only ca.pem in authorized clients. Never share ca.key.
+# ca_dir = "private-ca"
+# ca_port = 443

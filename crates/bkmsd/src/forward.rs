@@ -20,6 +20,10 @@ use tokio::{
 
 use crate::tls::Endpoint;
 mod ca;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod desktop;
+pub mod trust;
+
 #[derive(Clone)]
 enum Tls {
     Fixed(Endpoint),
@@ -35,6 +39,10 @@ pub struct Options {
     /// Loopback listener (default 127.0.0.1:8899).
     #[arg(long)]
     listen: Option<SocketAddr>,
+    /// Skip first-run questions while respecting previously saved CA choices.
+    #[arg(long)]
+    #[serde(skip)]
+    no_prompt: bool,
     /// Always tunnel CONNECT without prompting or using saved CA settings.
     #[arg(long, conflicts_with_all = ["tls_origin", "ca_dir", "ca_port"])]
     #[serde(skip)]
@@ -93,7 +101,7 @@ pub async fn serve(
     config: bkmsd_core::Config,
     options: Options,
     check: bool,
-    stop: crate::lifecycle::Shutdown,
+    mut stop: crate::lifecycle::Shutdown,
 ) -> Result<()> {
     Engine::validate_config(&config)?;
     let listen = options.listen.unwrap_or(([127, 0, 0, 1], 8899).into());
@@ -105,7 +113,7 @@ pub async fn serve(
         options.ca_port.is_none() || options.ca_dir.is_some(),
         "ca_port requires ca_dir"
     );
-    let tls = if let Some(dir) = &options.ca_dir {
+    let mut tls = if let Some(dir) = &options.ca_dir {
         ensure!(
             options.tls_origin.is_none() && options.tls_cert.is_none() && options.tls_key.is_none(),
             "local CA and fixed TLS settings are mutually exclusive"
@@ -150,10 +158,39 @@ pub async fn serve(
     } else {
         TcpSocket::new_v6()?
     };
+    let prompt =
+        tls.is_none() && !options.tunnel_only && !options.no_prompt && trust::needs_prompt();
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
     socket.bind(listen)?;
-    let engine = reporter.attach(build_engine(config, tls.as_ref())?);
+    #[cfg(target_os = "linux")]
+    if prompt {
+        // Reuse TIME_WAIT addresses at bind, then reserve this port during consent.
+        socket.set_reuseaddr(false)?;
+    }
+    if tls.is_none() && !options.tunnel_only {
+        let setup = tokio::select! {
+            _ = stop.changed() => return Ok(()),
+            setup = trust::automatic(prompt) => setup,
+        };
+        match setup {
+            Ok(Some(ca)) => tls = Some(Tls::Dynamic(std::sync::Arc::new(ca), 443)),
+            Ok(None) => {}
+            Err(err) => eprintln!("HTTPS setup failed ({err:#}). Using CONNECT tunnels."),
+        }
+    }
+    let engine = reporter.attach(match build_engine(config.clone(), tls.as_ref()) {
+        Err(err) if options.ca_dir.is_none() && matches!(tls, Some(Tls::Dynamic(..))) => {
+            eprintln!("HTTPS setup failed ({err:#}). Using CONNECT tunnels.");
+            tls = None;
+            Engine::new_tunnel(config)?
+        }
+        result => result?,
+    });
+    #[cfg(target_os = "linux")]
+    if prompt {
+        socket.set_reuseaddr(true)?;
+    }
     let listener = socket.listen(1024)?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
     reporter.listening();

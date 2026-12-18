@@ -61,6 +61,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install or remove trust for the default local HTTPS proxy CA.
+    Ca {
+        #[arg(value_enum)]
+        action: forward::trust::Action,
+    },
     /// Evict oldest inactive entries in a dedicated BKMSD cache directory.
     CachePrune {
         #[arg(long)]
@@ -219,7 +224,7 @@ impl Cli {
             Command::Download { concurrency, .. }
             | Command::Forward { concurrency, .. }
             | Command::Serve { concurrency, .. } => *concurrency,
-            Command::Bench { .. } | Command::CachePrune { .. } => None,
+            Command::Ca { .. } | Command::Bench { .. } | Command::CachePrune { .. } => None,
         };
         config.concurrency = concurrency
             .or(settings.concurrency)
@@ -365,6 +370,7 @@ async fn execute(
     reporter: &telemetry::Reporter,
 ) -> Result<()> {
     match command {
+        Command::Ca { action } => forward::trust::manage(action).await,
         Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib, stop).await,
         Command::Download {
             url,

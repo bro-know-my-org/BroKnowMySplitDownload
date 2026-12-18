@@ -74,7 +74,7 @@ async fn exercise(forward: bool) {
     cmd.current_dir(root.path())
         .args(["--threshold", "1", "--segment-size", "128KiB"]);
     if forward {
-        cmd.args(["forward", "--stats-secs", "1"]);
+        cmd.args(["forward", "--tunnel-only", "--stats-secs", "1"]);
     } else {
         std::fs::write(
             root.path().join("service.toml"),
@@ -142,7 +142,7 @@ async fn zero_overrides_config_and_forward_defaults_to_silent() {
     .unwrap();
     for args in [
         &["--config", "proxy.toml", "serve", "--stats-secs", "0"][..],
-        &["forward"],
+        &["forward", "--tunnel-only"],
     ] {
         let mut proxy = Command::new(env!("CARGO_BIN_EXE_bkmsd"))
             .current_dir(root.path())

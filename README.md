@@ -47,7 +47,7 @@ bkmsd cache-prune --cache-dir "$HOME/.cache/bkmsd" --max-mib 4096
 
 ## 本机代理
 
-两种代理都只监听回环地址，没有访问认证，适用于可信的本机环境。默认以前台进程运行，按 Ctrl+C 停止。BKMSD 不会修改系统代理设置或安装 CA。
+两种代理都只监听回环地址，没有访问认证，适用于可信的本机环境。默认以前台进程运行，按 Ctrl+C 停止。BKMSD 不会修改系统代理设置。只有在终端明确确认后才会安装根证书。
 
 ### 固定上游反向代理
 
@@ -67,7 +67,40 @@ bkmsd forward --listen 127.0.0.1:8899
 
 在另一个终端为客户端指定代理，例如 `curl --proxy http://127.0.0.1:8899 http://example.org/file.zip -o file.zip`。
 
-HTTP 请求进入下载引擎。HTTPS 默认通过 CONNECT 隧道透传，无法分片。需要分片时可用 `download` 直连或使用固定反代。仅对自己管理的公开下载域名，可用 `--tls-origin`、`--tls-cert` 和 `--tls-key` 为指定主机和端口终止 TLS，客户端须信任该证书。
+首次在终端运行 `bkmsd forward` 时，程序会生成本地 CA，显示证书路径、SHA-256 指纹与信任范围。输入 `yes` 并完成系统授权后，程序会检查信任库，成功后自动启用 HTTPS 加速。将客户端的 HTTP 和 HTTPS 代理均设为 `http://127.0.0.1:8899`。代理能够读取匹配连接中的密码、令牌等内容。只在可信设备上使用。
+
+| 平台 | 信任范围 | 默认 CA 目录 |
+| --- | --- | --- |
+| Linux | 系统级，需 sudo 和发行版的证书更新工具 | `$XDG_DATA_HOME/bkmsd/ca`，默认 `~/.local/share/bkmsd/ca` |
+| macOS | 当前用户登录钥匙串 | `~/Library/Application Support/bkmsd/ca` |
+| Windows | 当前用户的受信任根证书库 | `%LOCALAPPDATA%\bkmsd\ca` |
+
+直接回车会记住拒绝，HTTPS 继续透传。后台启动不会询问，只有保存的指纹和进程使用的信任库匹配时才自动启用。设置 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 会覆盖系统信任来源，系统撤销不会同步到自定义证书包。请同步更新证书包，或使用 `bkmsd ca remove` 撤销授权并重启。Linux 自动识别常见的 `update-ca-certificates` 和 `update-ca-trust` 布局。未识别、安装失败或已失去信任时，仍可使用 HTTP 加速和 HTTPS 隧道。使用独立信任库的客户端可能需要额外配置。
+
+- `bkmsd ca install` 重新引导安装默认 CA。
+- `bkmsd ca remove` 撤销默认 CA 信任，保留本地文件。请重启已运行的代理。
+- 若信任变更中断，程序会保留原指纹并暂停自动加速。请先恢复原证书，再重试安装或撤销。管理信任时请取消 `SSL_CERT_FILE` 和 `SSL_CERT_DIR` 覆盖。
+- `bkmsd forward --tunnel-only` 本次只透传 CONNECT。
+- `bkmsd forward --no-prompt` 跳过首次询问，仍使用已保存的授权。升级 Windows 登录任务时请用新版脚本重新注册。
+- 仅处理一个自管域名时，用 `--tls-origin`、`--tls-cert` 和 `--tls-key` 指定主机、端口与证书。
+
+### 高级用法：手动管理 CA
+
+显式指定 `--ca-dir` 会跳过安装引导和自动信任检查，直接启用 HTTPS 处理。请使用当前用户独占的目录。
+
+```sh
+bkmsd forward --ca-dir "$HOME/.local/share/bkmsd/ca"
+```
+
+首次启动生成根证书 `ca.pem` 和私钥 `ca.key`，重启复用。另开终端，先让单次 curl 请求信任该证书，保留源站证书校验。
+
+```sh
+curl --proxy http://127.0.0.1:8899 --cacert "$HOME/.local/share/bkmsd/ca/ca.pem" "$URL" -o file.zip
+```
+
+长期使用时，可将公开证书 `ca.pem` 导入目标客户端或系统的受信任根证书库，并将 HTTP 和 HTTPS 代理均设为 `http://127.0.0.1:8899`。系统信任会影响其他应用。切勿分享或导入 `ca.key`。停用时撤销代理设置和已导入的根证书。Unix 下目录和私钥权限分别建议为 700 和 600。
+
+默认处理 CONNECT 到 443 端口的 DNS 名，使用 `--ca-port` 可改为另一个端口。IP 地址、带尾点的域名和其他端口仍透传。客户端须支持 SNI 和 HTTP/1.1。使用独立信任库的应用可能需要单独导入证书；证书固定或双向 TLS 的服务应绕过代理。握手失败不会自动降级。符合分片条件的下载由引擎加速，普通请求按现有代理规则转发。
 
 ## 配置与后台运行
 

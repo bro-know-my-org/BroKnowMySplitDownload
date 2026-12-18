@@ -54,6 +54,7 @@ if ($Command -eq 'install') {
     $action = $definition.Actions.Create(0) # TASK_ACTION_EXEC
     $action.Path = $binary
     $action.Arguments = '--config "{0}" {1}' -f $source, $mode
+    if ($Forward) { $action.Arguments += ' --no-prompt' }
     $action.WorkingDirectory = [IO.Path]::GetDirectoryName($source)
     # TASK_CREATE only. Registration fails atomically if the name already exists.
     $null = $root.RegisterTaskDefinition($name, $definition, 2, $sid, $null, 3)

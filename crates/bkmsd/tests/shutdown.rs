@@ -102,7 +102,7 @@ async fn forward_int_drains_connect_tunnel() {
     timeout(Duration::from_secs(5), async {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dest = origin.local_addr().unwrap();
-        let (mut child, addr) = start(&["forward"]).await;
+        let (mut child, addr) = start(&["forward", "--tunnel-only"]).await;
         let mut tunnel = BufReader::new(TcpStream::connect(addr).await.unwrap());
         let request = format!("CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n");
         tunnel.write_all(request.as_bytes()).await.unwrap();

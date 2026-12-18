@@ -12,6 +12,8 @@
 | 文件校验、续传和缓存清理 | `cargo test --locked -p bkmsd --bin bkmsd --test cli --test resume --test entrypoints` |
 | 反代并发共享和跨进程缓存 | `cargo test --locked -p bkmsd --test coalesce --test persistent` |
 | 代理配置、统计和退出 | `cargo test --locked -p bkmsd --test forward_config --test service_config --test service_stats --test shutdown` |
+| HTTPS 正向代理、动态 CA 与分片（Linux，需要 OpenSSL 3） | `cargo build --locked -p bkmsd && BKMSD_BINARY=target/debug/bkmsd uv run --no-project tests/forward_tls.py` |
+| 首次授权、拒绝记忆与透传回退（Linux） | `cargo build --locked -p bkmsd && uv run --no-project tests/forward_setup.py` |
 
 回环源站可模拟弱 ETag、错位区间、传输中断和延迟结束。排查重复下载时，分别核对源站请求区间、实际发送字节和客户端收到的内容。一次探测通常多读一个字节。取消时应单独统计未消费的字节，不能把写入套接字的数据视为客户端已经读取。
 

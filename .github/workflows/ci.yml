@@ -57,7 +57,9 @@ jobs:
           python tests/dist_smoke.py target/dist
       - name: Verify isolated CONNECT and upstream TLS trust
         if: runner.os == 'Linux'
-        run: timeout 30 python3 tests/forward_tls.py
+        run: |
+          timeout 30 python3 tests/forward_tls.py
+          timeout 30 python3 tests/forward_setup.py
       - name: Verify systemd unit offline
         if: runner.os == 'Linux'
         run: |
