@@ -51,7 +51,9 @@ impl Store {
         fs::create_dir_all(&dir)?;
         let lock = File::options()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(dir.join(".lock"))?;
         lock.try_lock()?;
         let mut store = Self {
