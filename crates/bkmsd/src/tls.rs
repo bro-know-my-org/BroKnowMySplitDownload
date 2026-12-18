@@ -1,4 +1,4 @@
-//! Optional TLS endpoint for one operator-managed origin. No CA or trust-store writes.
+//! Each TLS endpoint is bound to one CONNECT authority.
 use anyhow::{Result, ensure};
 use bkmsd_core::Engine;
 use http::{Uri, header::HOST, uri::Authority};
@@ -29,9 +29,16 @@ impl Endpoint {
             "expected DNS name and port"
         );
         let chain = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
+        Self::new(authority, chain, PrivateKeyDer::from_pem_file(key)?)
+    }
+
+    pub fn new(
+        authority: Authority,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self> {
         let provider = ring::default_provider();
-        let identity =
-            CertifiedKey::from_der(chain, PrivateKeyDer::from_pem_file(key)?, &provider)?;
+        let identity = CertifiedKey::from_der(chain, key, &provider)?;
         identity.keys_match()?;
         let mut resolver = ResolvesServerCertUsingSni::new();
         // Also validates that this DNS name is covered by the supplied leaf.

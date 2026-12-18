@@ -14,11 +14,17 @@ use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::copy_bidirectional,
-    net::{TcpListener, TcpStream},
+    net::{TcpSocket, TcpStream},
     time::timeout,
 };
 
 use crate::tls::Endpoint;
+mod ca;
+#[derive(Clone)]
+enum Tls {
+    Fixed(Endpoint),
+    Dynamic(std::sync::Arc<ca::LocalCa>, u16),
+}
 
 #[derive(Default, clap::Args, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -29,6 +35,16 @@ pub struct Options {
     /// Loopback listener (default 127.0.0.1:8899).
     #[arg(long)]
     listen: Option<SocketAddr>,
+    /// Always tunnel CONNECT without prompting or using saved CA settings.
+    #[arg(long, conflicts_with_all = ["tls_origin", "ca_dir", "ca_port"])]
+    #[serde(skip)]
+    tunnel_only: bool,
+    /// Generate or reuse a private local CA for HTTPS downloads (DNS names only).
+    #[arg(long, conflicts_with = "tls_origin")]
+    ca_dir: Option<PathBuf>,
+    /// CONNECT port for local CA mode (default 443).
+    #[arg(long)]
+    ca_port: Option<u16>,
     /// Terminate TLS only for this exact DNS name and port.
     #[arg(long, value_name="HOST:PORT", requires_all=["tls_cert","tls_key"])]
     tls_origin: Option<String>,
@@ -44,9 +60,19 @@ impl Options {
     pub fn merge(&mut self, file: Self, path: Option<&Path>) {
         self.listen = self.listen.or(file.listen);
         self.stats_secs = self.stats_secs.or(file.stats_secs);
+        if !self.tunnel_only && self.tls_origin.is_none() {
+            self.ca_port = self.ca_port.or(file.ca_port);
+        }
         // Never combine an origin from one source with credentials from another.
-        if self.tls_origin.is_none() {
+        if !self.tunnel_only && self.tls_origin.is_none() && self.ca_dir.is_none() {
             let base = path.and_then(Path::parent).unwrap_or(Path::new(""));
+            self.ca_dir = file.ca_dir.map(|p| {
+                if p.as_os_str().is_empty() {
+                    p
+                } else {
+                    base.join(p)
+                }
+            });
             self.tls_origin = file.tls_origin;
             self.tls_cert = file.tls_cert.map(|p| base.join(p));
             self.tls_key = file.tls_key.map(|p| base.join(p));
@@ -54,38 +80,81 @@ impl Options {
     }
 }
 
+fn build_engine(config: bkmsd_core::Config, tls: Option<&Tls>) -> Result<Engine> {
+    match tls {
+        Some(Tls::Dynamic(ca, _)) => Engine::new_excluding_root(config, ca.der()),
+        Some(Tls::Fixed(_)) => Engine::new(config),
+        None => Engine::new_tunnel(config),
+    }
+}
+
 pub async fn serve(
     reporter: &crate::telemetry::Reporter,
-    engine: Engine,
+    config: bkmsd_core::Config,
     options: Options,
     check: bool,
     stop: crate::lifecycle::Shutdown,
 ) -> Result<()> {
+    Engine::validate_config(&config)?;
     let listen = options.listen.unwrap_or(([127, 0, 0, 1], 8899).into());
     ensure!(
         listen.ip().is_loopback(),
         "proxy requires a loopback address"
     );
-    let tls = match (&options.tls_origin, options.tls_cert, options.tls_key) {
-        (Some(origin), Some(cert), Some(key)) => Some(Endpoint::load(
-            origin.parse().context("invalid TLS origin")?,
-            cert,
-            key,
-        )?),
-        (None, None, None) => None,
-        _ => anyhow::bail!("TLS origin, certificate and key must be provided together"),
+    ensure!(
+        options.ca_port.is_none() || options.ca_dir.is_some(),
+        "ca_port requires ca_dir"
+    );
+    let tls = if let Some(dir) = &options.ca_dir {
+        ensure!(
+            options.tls_origin.is_none() && options.tls_cert.is_none() && options.tls_key.is_none(),
+            "local CA and fixed TLS settings are mutually exclusive"
+        );
+        let port = options.ca_port.unwrap_or(443);
+        ensure!(
+            port > 0 && !dir.as_os_str().is_empty(),
+            "expected a CA directory and nonzero port"
+        );
+        ca::LocalCa::load(dir, check)
+            .await?
+            .map(|ca| Tls::Dynamic(std::sync::Arc::new(ca), port))
+    } else {
+        match (&options.tls_origin, options.tls_cert, options.tls_key) {
+            (Some(origin), Some(cert), Some(key)) => Some(Tls::Fixed(Endpoint::load(
+                origin.parse().context("invalid TLS origin")?,
+                cert,
+                key,
+            )?)),
+            (None, None, None) => None,
+            _ => anyhow::bail!("TLS origin, certificate and key must be provided together"),
+        }
     };
     if check {
-        println!(
-            "{}",
-            serde_json::json!({
-                "listen": listen, "stats_secs": options.stats_secs.unwrap_or_default(),
-                "tls_origin": options.tls_origin,
-            })
-        );
+        if options.ca_dir.is_some() && tls.is_none() {
+            Engine::new(config)?;
+        } else {
+            build_engine(config, tls.as_ref())?;
+        }
+        let mut report = serde_json::json!({
+            "listen": listen, "stats_secs": options.stats_secs.unwrap_or_default(),
+            "tls_origin": options.tls_origin,
+        });
+        if options.ca_dir.is_some() {
+            report["ca_port"] = options.ca_port.unwrap_or(443).into();
+        }
+        println!("{report}");
         return Ok(());
     }
-    let listener = TcpListener::bind(listen).await?;
+    let socket = if listen.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(listen)?;
+    let engine = reporter.attach(build_engine(config, tls.as_ref())?);
+    let listener = socket.listen(1024)?;
     eprintln!("Listening on http://{}", listener.local_addr()?);
     reporter.listening();
     crate::lifecycle::accept(listener, stop, |socket, mut stop| {
@@ -140,7 +209,7 @@ fn valid_host(authority: &Authority) -> bool {
 
 async fn handle(
     engine: &Engine,
-    tls: Option<&Endpoint>,
+    tls: Option<&Tls>,
     mut req: Request<Incoming>,
     stop: crate::lifecycle::Shutdown,
 ) -> Result<Reply, Infallible> {
@@ -175,7 +244,27 @@ async fn handle(
     let Some(port) = authority.port_u16() else {
         return bad();
     };
-    if let Some(endpoint) = tls.filter(|endpoint| endpoint.matches(authority)).cloned() {
+    let endpoint = match tls {
+        Some(Tls::Fixed(endpoint)) if endpoint.matches(authority) => Some(endpoint.clone()),
+        Some(Tls::Dynamic(ca, selected)) if port == *selected && ca::is_dns(authority.host()) => {
+            match ca.endpoint(authority.clone()) {
+                Ok(endpoint) => Some(endpoint),
+                Err(err) => {
+                    static LAST: std::sync::Mutex<Option<std::time::Instant>> =
+                        std::sync::Mutex::new(None);
+                    if let Ok(mut last) = LAST.try_lock()
+                        && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        *last = Some(std::time::Instant::now());
+                        eprintln!("Local TLS certificate unavailable: {err}");
+                    }
+                    return Ok(empty(StatusCode::BAD_GATEWAY));
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some(endpoint) = endpoint {
         let upgrade = hyper::upgrade::on(&mut req);
         let engine = engine.clone();
         tokio::spawn(async move {

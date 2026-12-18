@@ -393,14 +393,7 @@ async fn execute(
             download::bench(config, url, concurrency, reporting).await
         }
         Command::Forward { options, check, .. } => {
-            forward::serve(
-                reporter,
-                reporter.attach(Engine::new(config)?),
-                options,
-                check,
-                stop,
-            )
-            .await
+            forward::serve(reporter, config, options, check, stop).await
         }
         Command::Serve {
             listen,
