@@ -24,6 +24,38 @@ use std::{
 };
 use tokio::{sync::Semaphore, time::timeout};
 
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+
+enum UpstreamTrust<'a> {
+    Native,
+    Excluding(&'a [u8]),
+    Tunnel,
+}
+
+fn upstream_tls(
+    errors: &[rustls_native_certs::Error],
+    certs: Vec<CertificateDer<'static>>,
+    excluded: &[u8],
+) -> Result<ClientConfig> {
+    let mut local = RootCertStore::empty();
+    local.add(CertificateDer::from(excluded))?;
+    let anchor = &local.roots[0];
+    let mut roots = RootCertStore::empty();
+    let (_, ignored) = roots.add_parsable_certificates(certs);
+    roots.roots.retain(|root| {
+        root.subject != anchor.subject
+            || root.subject_public_key_info != anchor.subject_public_key_info
+    });
+    ensure!(
+        !roots.is_empty() || (ignored == 0 && errors.is_empty()),
+        "no usable upstream roots after exclusion ({ignored} invalid certificates, native errors: {errors:?})"
+    );
+    // An empty store deliberately rejects every upstream TLS certificate.
+    Ok(ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
 pub type Body = UnsyncBoxBody<Bytes, anyhow::Error>;
 /// A locally verified prefix of this exact URI and identity representation.
 pub struct Prefix {
@@ -188,6 +220,20 @@ impl Engine {
     }
 
     pub fn new(config: Config) -> Result<Self> {
+        Self::build(config, UpstreamTrust::Native)
+    }
+
+    /// For HTTP forwarding and opaque CONNECT tunnels only. Direct TLS trusts no roots.
+    pub fn new_tunnel(config: Config) -> Result<Self> {
+        Self::build(config, UpstreamTrust::Tunnel)
+    }
+
+    /// Exclude upstream roots matching the DER certificate’s subject and public key.
+    pub fn new_excluding_root(config: Config, excluded: &[u8]) -> Result<Self> {
+        Self::build(config, UpstreamTrust::Excluding(excluded))
+    }
+
+    pub fn validate_config(config: &Config) -> Result<()> {
         ensure!(
             config.segment_size > 0
                 && config.segment_size <= 128 * MIB
@@ -196,14 +242,33 @@ impl Engine {
                 && (1..=32).contains(&config.concurrency),
             "invalid segment, window or concurrency limit"
         );
+        Ok(())
+    }
+
+    fn build(config: Config, trust: UpstreamTrust<'_>) -> Result<Self> {
+        Self::validate_config(&config)?;
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(Duration::from_secs(10)));
-        let connector = HttpsConnectorBuilder::new()
-            .with_native_roots()?
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(http);
+        let builder = HttpsConnectorBuilder::new();
+        let builder = match trust {
+            UpstreamTrust::Native => builder.with_native_roots()?,
+            UpstreamTrust::Tunnel => builder.with_tls_config(
+                ClientConfig::builder()
+                    .with_root_certificates(RootCertStore::empty())
+                    .with_no_client_auth(),
+            ),
+            UpstreamTrust::Excluding(der) => {
+                let native = rustls_native_certs::load_native_certs();
+                ensure!(
+                    !native.certs.is_empty(),
+                    "no native root CA certificates found ({:?})",
+                    native.errors
+                );
+                builder.with_tls_config(upstream_tls(&native.errors, native.certs, der)?)
+            }
+        };
+        let connector = builder.https_or_http().enable_http1().wrap_connector(http);
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .pool_max_idle_per_host(8)
@@ -436,4 +501,86 @@ fn plain(
         };
         StreamBody::new(stream).boxed_unsync()
     })
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+    use tokio_rustls::{TlsAcceptor, TlsConnector, rustls::ServerConfig};
+
+    #[test]
+    fn invalid_der_requires_a_usable_upstream_root() {
+        let local = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = local.cert.der();
+        let invalid = CertificateDer::from(vec![0]);
+        assert!(upstream_tls(&[], vec![cert.clone()], &invalid).is_err());
+        assert!(upstream_tls(&[], vec![invalid.clone()], cert).is_err());
+        assert!(upstream_tls(&[], vec![invalid.clone(), cert.clone()], cert).is_err());
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        assert!(upstream_tls(&[], vec![invalid, other.cert.der().clone()], cert).is_ok());
+    }
+
+    #[test]
+    fn partial_native_load_requires_a_remaining_root() {
+        let local = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = local.cert.der();
+        let errors = [rustls_native_certs::Error {
+            context: "missing upstream bundle",
+            kind: rustls_native_certs::ErrorKind::Os("load failed".into()),
+        }];
+        let err = upstream_tls(&errors, vec![cert.clone()], cert).unwrap_err();
+        assert!(err.to_string().contains("missing upstream bundle"));
+        assert!(upstream_tls(&[], vec![cert.clone()], cert).is_ok());
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        assert!(upstream_tls(&errors, vec![cert.clone(), other.cert.der().clone()], cert).is_ok());
+    }
+
+    #[test]
+    fn config_validation_matches_engine_construction() {
+        let mut config = Config::default();
+        Engine::validate_config(&config).unwrap();
+        Engine::new_tunnel(config.clone()).unwrap();
+        config.concurrency = 0;
+        assert!(Engine::new_tunnel(config.clone()).is_err());
+        assert!(Engine::validate_config(&config).is_err());
+        assert!(Engine::new(config).is_err());
+    }
+
+    #[tokio::test]
+    async fn excluded_root_is_never_trusted_even_when_it_is_the_only_root() {
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = server.cert.der().clone();
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let other = other.cert.der().clone();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.serial_number = Some(42_u64.into());
+        let renewed = params.self_signed(&server.signing_key).unwrap();
+        assert_ne!(renewed.der(), &cert);
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.clone()],
+                server.signing_key.serialize_der().try_into().unwrap(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        for (roots, excluded, trusted) in [
+            (vec![cert.clone()], &cert, false),
+            (vec![cert.clone()], renewed.der(), false),
+            (
+                vec![cert.clone(), other.clone(), cert.clone()],
+                &cert,
+                false,
+            ),
+            (vec![cert.clone(), other.clone()], &other, true),
+        ] {
+            let client = TlsConnector::from(Arc::new(upstream_tls(&[], roots, excluded).unwrap()));
+            let (a, b) = tokio::io::duplex(16384);
+            let (result, _) = tokio::join!(
+                client.connect("localhost".try_into().unwrap(), a),
+                acceptor.accept(b)
+            );
+            assert_eq!(result.is_ok(), trusted);
+        }
+    }
 }
