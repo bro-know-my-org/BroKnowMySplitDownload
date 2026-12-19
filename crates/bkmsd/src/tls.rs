@@ -1,4 +1,8 @@
 //! Each TLS endpoint is bound to one CONNECT authority.
+use crate::stats::{
+    delivery::Delivery,
+    model::{Entry, ErrorKind},
+};
 use anyhow::{Result, ensure};
 use bkmsd_core::Engine;
 use http::{Uri, header::HOST, uri::Authority};
@@ -68,38 +72,48 @@ impl Endpoint {
         engine: Engine,
         stream: Upgraded,
         mut stop: crate::lifecycle::Shutdown,
-    ) -> Result<()> {
+        reporter: &crate::telemetry::Reporter,
+    ) -> Result<bool, ErrorKind> {
         let tls = tokio::select! {
-            _ = stop.changed() => return Ok(()),
+            _ = stop.changed() => return Ok(false),
             result = tokio::time::timeout(
             Duration::from_secs(10),
             self.accept.accept(TokioIo::new(stream)),
-        ) => result??,
+        ) => result.map_err(|_| ErrorKind::Timeout)?.map_err(|_| ErrorKind::Tls)?,
         };
+        let delivery = Delivery::new(reporter.0.is_some());
         let service = service_fn(|req: http::Request<hyper::body::Incoming>| async {
             let mut hosts = req.headers().get_all(HOST).iter();
             let host = hosts.next().and_then(|h| h.to_str().ok());
-            ensure!(
-                hosts.next().is_none()
-                    && host.is_some_and(|h| {
-                        h.eq_ignore_ascii_case(self.origin.authority().unwrap().as_str())
-                            || (self.origin.port_u16() == Some(443)
-                                && h.eq_ignore_ascii_case(self.origin.host().unwrap()))
-                    }),
-                "Host must match CONNECT"
-            );
-            let response = crate::proxy::handle(&engine, &self.origin, req).await?;
-            Ok::<_, anyhow::Error>(response)
+            let valid = hosts.next().is_none()
+                && host.is_some_and(|h| {
+                    h.eq_ignore_ascii_case(self.origin.authority().unwrap().as_str())
+                        || (self.origin.port_u16() == Some(443)
+                            && h.eq_ignore_ascii_case(self.origin.host().unwrap()))
+                });
+            if !valid {
+                reporter
+                    .task(
+                        Entry::Https,
+                        self.origin.host(),
+                        None,
+                        req.method() == http::Method::GET,
+                    )
+                    .finish(Some(ErrorKind::InvalidRequest));
+                return Ok(crate::proxy::rejection(http::StatusCode::BAD_REQUEST));
+            }
+            crate::proxy::handle(&engine, &self.origin, req, reporter, &delivery).await
         });
-        let conn = http1::Builder::new().serve_connection(TokioIo::new(tls), service);
+        let conn =
+            http1::Builder::new().serve_connection(TokioIo::new(delivery.wrap(tls)), service);
         tokio::pin!(conn);
         tokio::select! {
-            result = &mut conn => result?,
+            result = &mut conn => result.map_err(|_| ErrorKind::Http)?,
             _ = stop.changed() => {
                 conn.as_mut().graceful_shutdown();
-                conn.await?;
+                conn.await.map_err(|_| ErrorKind::Http)?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }

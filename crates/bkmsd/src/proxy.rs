@@ -28,7 +28,7 @@ pub async fn serve(
     let listener = TcpListener::bind(listen).await?;
     let address = listener.local_addr()?;
     eprintln!("Listening on http://{address}");
-    reporter.listen(address);
+    reporter.listening(address);
     run(engine, listener, upstream, pool, stop, reporter.clone()).await
 }
 
@@ -139,16 +139,19 @@ pub(crate) async fn handle(
     engine: &Engine,
     origin: &Uri,
     request: Request<Incoming>,
+    reporter: &Reporter,
+    delivery: &Delivery,
 ) -> Result<Response<Either<Body, Empty<Bytes>>>, Infallible> {
     route(
         engine,
         origin,
         request,
         None,
-        &Reporter::default(),
+        reporter,
         Entry::Https,
-        &Delivery::default(),
-    ).await
+        delivery,
+    )
+    .await
 }
 
 async fn route(

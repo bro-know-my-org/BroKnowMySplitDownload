@@ -69,14 +69,10 @@ impl Reporter {
         }
     }
 
-    pub fn listen(&self, address: SocketAddr) {
+    pub fn listening(&self, address: SocketAddr) {
         if let Some(collector) = &self.2 {
             collector.listen(address);
         }
-        self.listening();
-    }
-
-    pub fn listening(&self) {
         if let Some(stats) = &self.0 {
             stats.ready.notify_one();
         }

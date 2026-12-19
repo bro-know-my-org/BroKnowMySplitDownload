@@ -1,3 +1,13 @@
+use crate::{
+    stats::{
+        collector::Task,
+        delivery::Delivery,
+        model::{Entry, ErrorKind, Method as TransferMethod},
+        tunnel,
+    },
+    telemetry::{Connection, Reporter},
+};
+
 use std::{
     convert::Infallible,
     net::{Ipv6Addr, SocketAddr},
@@ -19,7 +29,7 @@ use tokio::{
 };
 
 use crate::tls::Endpoint;
-mod ca;
+pub(crate) mod ca;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod desktop;
 pub mod trust;
@@ -38,7 +48,7 @@ pub struct Options {
     pub stats_secs: Option<u32>,
     /// Loopback listener (default 127.0.0.1:8899).
     #[arg(long)]
-    listen: Option<SocketAddr>,
+    pub(crate) listen: Option<SocketAddr>,
     /// Skip first-run questions while respecting previously saved CA choices.
     #[arg(long)]
     #[serde(skip)]
@@ -49,7 +59,7 @@ pub struct Options {
     tunnel_only: bool,
     /// Generate or reuse a private local CA for HTTPS downloads (DNS names only).
     #[arg(long, conflicts_with = "tls_origin")]
-    ca_dir: Option<PathBuf>,
+    pub(crate) ca_dir: Option<PathBuf>,
     /// CONNECT port for local CA mode (default 443).
     #[arg(long)]
     ca_port: Option<u16>,
@@ -192,17 +202,30 @@ pub async fn serve(
         socket.set_reuseaddr(true)?;
     }
     let listener = socket.listen(1024)?;
-    eprintln!("Listening on http://{}", listener.local_addr()?);
-    reporter.listening();
+    let address = listener.local_addr()?;
+    eprintln!("Listening on http://{address}");
+    reporter.listening(address);
     crate::lifecycle::accept(listener, stop, |socket, mut stop| {
         let engine = engine.clone();
         let tls = tls.clone();
+        let reporter = reporter.clone();
         async move {
             let upgrades = stop.clone();
-            let service =
-                service_fn(|request| handle(&engine, tls.as_ref(), request, upgrades.clone()));
+            let connection = reporter.connection();
+            let delivery = Delivery::new(reporter.0.is_some());
+            let service = service_fn(|request| {
+                handle(
+                    &engine,
+                    tls.as_ref(),
+                    request,
+                    upgrades.clone(),
+                    &reporter,
+                    connection.clone(),
+                    &delivery,
+                )
+            });
             let conn = http1::Builder::new()
-                .serve_connection(TokioIo::new(socket), service)
+                .serve_connection(TokioIo::new(delivery.wrap(socket)), service)
                 .with_upgrades();
             tokio::pin!(conn);
             tokio::select! {
@@ -249,10 +272,22 @@ async fn handle(
     tls: Option<&Tls>,
     mut req: Request<Incoming>,
     stop: crate::lifecycle::Shutdown,
+    reporter: &Reporter,
+    connection: Option<std::sync::Arc<Connection>>,
+    delivery: &Delivery,
 ) -> Result<Reply, Infallible> {
-    let bad = || Ok(empty(StatusCode::BAD_REQUEST));
+    let mut task = reporter.task(
+        Entry::Forward,
+        req.uri().host(),
+        req.uri().path().rsplit('/').next(),
+        req.method() == Method::GET,
+    );
+    let bad = |mut task: Task| {
+        task.finish(Some(ErrorKind::InvalidRequest));
+        Ok(empty(StatusCode::BAD_REQUEST))
+    };
     let Some(authority) = req.uri().authority().filter(|a| valid_host(a)) else {
-        return bad();
+        return bad(task);
     };
     if req.headers().contains_key(header::UPGRADE)
         || req.headers().contains_key(header::PROXY_AUTHORIZATION)
@@ -262,24 +297,42 @@ async fn handle(
                 .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
         })
     {
-        return bad();
+        return bad(task);
     }
     if req.method() != Method::CONNECT {
         if req.uri().scheme_str() != Some("http") {
-            return bad();
+            return bad(task);
         }
-        return Ok(match engine.forward(req).await {
-            Ok(response) if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
-                response.map(Either::Left)
+        let body_allowed = req.method() != Method::HEAD;
+        let result = if task.tracked() {
+            engine.forward_tracked(req, task.stats()).await
+        } else {
+            engine.forward(req).await
+        };
+        return Ok(match result {
+            Ok(response) if response.status() != StatusCode::SWITCHING_PROTOCOLS => task
+                .response(response, body_allowed, delivery)
+                .map(Either::Left),
+            result => {
+                let fallback = if task.has_segments() {
+                    ErrorKind::Segment
+                } else {
+                    ErrorKind::Connection
+                };
+                task.finish(Some(
+                    result.err().as_ref().map_or(ErrorKind::Http, |error| {
+                        ErrorKind::classify(error, fallback)
+                    }),
+                ));
+                empty(StatusCode::BAD_GATEWAY)
             }
-            _ => empty(StatusCode::BAD_GATEWAY),
         });
     }
     if req.uri().scheme().is_some() || req.uri().path_and_query().is_some() {
-        return bad();
+        return bad(task);
     }
     let Some(port) = authority.port_u16() else {
-        return bad();
+        return bad(task);
     };
     let endpoint = match tls {
         Some(Tls::Fixed(endpoint)) if endpoint.matches(authority) => Some(endpoint.clone()),
@@ -287,6 +340,7 @@ async fn handle(
             match ca.endpoint(authority.clone()) {
                 Ok(endpoint) => Some(endpoint),
                 Err(err) => {
+                    task.finish(Some(ErrorKind::Tls));
                     static LAST: std::sync::Mutex<Option<std::time::Instant>> =
                         std::sync::Mutex::new(None);
                     if let Ok(mut last) = LAST.try_lock()
@@ -302,26 +356,54 @@ async fn handle(
         _ => None,
     };
     if let Some(endpoint) = endpoint {
+        task.set_method(TransferMethod::TlsConnect);
         let upgrade = hyper::upgrade::on(&mut req);
         let engine = engine.clone();
+        let reporter = reporter.clone();
         tokio::spawn(async move {
+            let _connection = connection;
             if let Ok(stream) = upgrade.await {
-                let _ = endpoint.serve(engine, stream, stop).await;
+                match endpoint
+                    .serve(engine, stream, stop.clone(), &reporter)
+                    .await
+                {
+                    Ok(true) => task.finish(None),
+                    Ok(false) => {}
+                    Err(kind) => task.finish(Some(kind)),
+                }
             }
+            drop(task);
+            drop(stop);
         });
     } else {
         let host = authority.host().trim_matches(['[', ']']);
         let mut upstream =
             match timeout(Duration::from_secs(10), TcpStream::connect((host, port))).await {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(_)) => return Ok(empty(StatusCode::BAD_GATEWAY)),
-                Err(_) => return Ok(empty(StatusCode::GATEWAY_TIMEOUT)),
+                Ok(Err(_)) => {
+                    task.finish(Some(ErrorKind::Connection));
+                    return Ok(empty(StatusCode::BAD_GATEWAY));
+                }
+                Err(_) => {
+                    task.finish(Some(ErrorKind::Timeout));
+                    return Ok(empty(StatusCode::GATEWAY_TIMEOUT));
+                }
             };
         let upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
+            let _connection = connection;
             if let Ok(stream) = upgrade.await {
                 let _active = stop;
-                let _ = copy_bidirectional(&mut TokioIo::new(stream), &mut upstream).await;
+                task.set_method(TransferMethod::Tunnel);
+                let mut downstream = TokioIo::new(stream);
+                let result = if task.collecting() {
+                    tunnel::copy(&mut downstream, &mut upstream, &task).await
+                } else {
+                    copy_bidirectional(&mut downstream, &mut upstream)
+                        .await
+                        .map(|_| ())
+                };
+                task.finish(result.err().map(|_| ErrorKind::Connection));
             }
         });
     }
