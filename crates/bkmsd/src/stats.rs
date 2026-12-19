@@ -1,6 +1,8 @@
+pub mod cli;
 pub mod collector;
 pub mod config;
 pub mod counters;
+pub mod dates;
 pub mod delivery;
 pub mod ipc;
 pub mod model;

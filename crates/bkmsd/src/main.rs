@@ -62,6 +62,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Query local traffic and download statistics.
+    Stats(stats::cli::Options),
+    /// Show local proxies and statistics storage.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Install or remove trust for the default local HTTPS proxy CA.
     Ca {
         #[arg(value_enum)]
@@ -291,6 +298,11 @@ async fn main() -> Result<()> {
     {
         bail!("--progress-secs and --timeout-secs apply to download and bench only");
     }
+    match cli.command {
+        Command::Stats(options) => return stats::cli::run(options, settings.stats).await,
+        Command::Status { json } => return stats::cli::status(settings.stats, json).await,
+        _ => {}
+    }
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let pruning = matches!(cli.command, Command::CachePrune { .. });
@@ -398,6 +410,9 @@ async fn execute(
     reporter: &telemetry::Reporter,
 ) -> Result<()> {
     match command {
+        Command::Stats(_) | Command::Status { .. } => {
+            unreachable!()
+        }
         Command::Ca { action } => forward::trust::manage(action).await,
         Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib, stop).await,
         Command::Download {
