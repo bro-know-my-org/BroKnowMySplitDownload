@@ -275,11 +275,12 @@ async fn sample(
     let mut sampled_at = collector.started_millis;
     let mut epoch = UNINITIALIZED;
     loop {
-        let (flush_now, last) = tokio::select! {
+        let (flush_now, last, permit) = tokio::select! {
             biased;
-            _ = &mut stop => (true, true),
-            _ = flush.tick() => (true, false),
-            _ = timer.tick() => (false, false),
+            _ = &mut stop => (true, true, None),
+            _ = flush.tick() => (true, false, None),
+            permit = reserve_pressure_flush(&send, &collector) => (true, false, permit),
+            _ = timer.tick() => (false, false, None),
         };
         if last {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
@@ -332,7 +333,9 @@ async fn sample(
                 save.done = Some(done);
                 return send.send(save).await.is_ok() && written.await.unwrap_or(false);
             }
-            if send.try_send(save).is_err() {
+            if let Some(permit) = permit {
+                permit.send(save);
+            } else if send.try_send(save).is_err() {
                 collector
                     .counts
                     .edges
@@ -340,5 +343,54 @@ async fn sample(
                     .fetch_add(count, Relaxed);
             }
         }
+    }
+}
+
+async fn reserve_pressure_flush<'a>(
+    send: &'a mpsc::Sender<Save>,
+    collector: &Collector,
+) -> Option<mpsc::Permit<'a, Save>> {
+    let permit = send.reserve().await.ok();
+    collector.flush_under_pressure().await;
+    permit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::config::Settings;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn pressure_flush_wakes_when_the_writer_frees_capacity() {
+        let collector = Arc::new(Collector::new(
+            Settings::default(),
+            Default::default(),
+            Entry::Serve,
+        ));
+        let (send, mut receive) = mpsc::channel(1);
+        assert!(
+            send.try_send(Save {
+                generation: 0,
+                metrics: Vec::new(),
+                tasks: Vec::new(),
+                done: None,
+            })
+            .is_ok()
+        );
+        let mut flush = std::pin::pin!(reserve_pressure_flush(&send, &collector));
+        assert!(flush.as_mut().now_or_never().is_none());
+
+        for _ in 0..512 {
+            collector.task(Entry::Serve, None, None, true).finish(None);
+        }
+        assert!(flush.as_mut().now_or_never().is_none());
+        receive.try_recv().unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(1), flush)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(collector.take_records().len(), 512);
+        drop(permit);
     }
 }

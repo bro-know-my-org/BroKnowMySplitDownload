@@ -24,6 +24,34 @@ use std::{
 
 const MAX_ACTIVE: usize = 256;
 const MAX_RECORDS: usize = 1024;
+const FLUSH_RECORDS: usize = MAX_RECORDS / 2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn periodic_flush_can_consume_the_records_before_pressure_is_polled() {
+        let collector = Arc::new(Collector::new(
+            Settings::default(),
+            Default::default(),
+            Entry::Serve,
+        ));
+        for _ in 0..FLUSH_RECORDS {
+            collector.task(Entry::Serve, None, None, true).finish(None);
+        }
+        assert_eq!(collector.take_records().len(), FLUSH_RECORDS);
+        let mut flush = std::pin::pin!(collector.flush_under_pressure());
+        assert!(flush.as_mut().now_or_never().is_none());
+        for _ in 1..FLUSH_RECORDS {
+            collector.task(Entry::Serve, None, None, true).finish(None);
+        }
+        assert!(flush.as_mut().now_or_never().is_none());
+        collector.task(Entry::Serve, None, None, true).finish(None);
+        assert!(flush.now_or_never().is_some());
+    }
+}
 
 #[derive(Default)]
 pub struct Edges {
@@ -54,6 +82,7 @@ pub struct Collector {
     start: Instant,
     next: AtomicU64,
     detailed_active: AtomicU64,
+    record_pressure: tokio::sync::Notify,
     state: Mutex<State>,
 }
 
@@ -88,6 +117,7 @@ impl Collector {
             start: Instant::now(),
             next: 0.into(),
             detailed_active: 0.into(),
+            record_pressure: tokio::sync::Notify::new(),
             state: Mutex::default(),
         }
     }
@@ -169,6 +199,15 @@ impl Collector {
         std::mem::take(&mut self.state.lock().unwrap().records)
     }
 
+    pub async fn flush_under_pressure(&self) {
+        loop {
+            self.record_pressure.notified().await;
+            if self.state.lock().unwrap().records.len() >= FLUSH_RECORDS {
+                return;
+            }
+        }
+    }
+
     pub fn settle(&self) {
         let mut state = self.state.lock().unwrap();
         let mut settling = std::mem::take(&mut state.settling);
@@ -247,7 +286,9 @@ impl Collector {
             edges.logical_requests.fetch_add(1, Relaxed);
         }
         if download {
-            edges.started_tasks.fetch_add(1, Relaxed);
+            if entry == Entry::Download {
+                edges.started_tasks.fetch_add(1, Relaxed);
+            }
             edges.active_tasks.fetch_add(1, Relaxed);
         }
         let mut state = self.state.lock().unwrap();
@@ -258,6 +299,7 @@ impl Collector {
                 Some(Overflow {
                     counts: self.counts.clone(),
                     download,
+                    entry,
                     tunnel: AtomicBool::new(false),
                     segmented: AtomicBool::new(false),
                     observed: Mutex::default(),
@@ -348,6 +390,7 @@ pub struct Task(Option<Arc<Tracked>>, Option<Overflow>);
 struct Overflow {
     counts: Arc<Counters>,
     download: bool,
+    entry: Entry,
     tunnel: AtomicBool,
     segmented: AtomicBool,
     observed: Mutex<Option<Stats>>,
@@ -494,6 +537,7 @@ impl Task {
             finish_edges(
                 &overflow.counts.edges,
                 overflow.download,
+                overflow.entry,
                 overflow.tunnel.load(Relaxed),
                 overflow.segmented.load(Relaxed)
                     && overflow
@@ -521,6 +565,20 @@ impl Task {
             }
             counts.edges.client_received_bytes.fetch_add(bytes, Relaxed);
         }))
+    }
+
+    fn classify_as_request(&mut self) {
+        let changed = if let Some(task) = &self.0 {
+            let mut data = task.live.data.lock().unwrap();
+            std::mem::take(&mut data.0.download)
+        } else if let Some(overflow) = &mut self.1 {
+            std::mem::take(&mut overflow.download)
+        } else {
+            false
+        };
+        if changed && let Some(edges) = self.edges() {
+            edges.active_tasks.fetch_sub(1, Relaxed);
+        }
     }
 
     pub fn response(
@@ -552,6 +610,11 @@ impl Task {
             );
         }
         let status = response.status();
+        if status.is_redirection()
+            || matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)
+        {
+            self.classify_as_request();
+        }
         let length = response
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -621,6 +684,7 @@ impl Tracked {
         finish_edges(
             &self.collector.counts.edges,
             data.0.download,
+            data.0.entry,
             method == Method::Tunnel,
             method == Method::Segmented,
             outcome,
@@ -694,6 +758,9 @@ impl Collector {
         {
             if state.records.len() < MAX_RECORDS {
                 state.records.push(record);
+                if state.records.len() == FLUSH_RECORDS {
+                    self.record_pressure.notify_one();
+                }
             } else {
                 self.counts.edges.dropped_records.fetch_add(1, Relaxed);
             }
@@ -704,12 +771,16 @@ impl Collector {
 fn finish_edges(
     edges: &Edges,
     download: bool,
+    entry: Entry,
     tunnel: bool,
     segmented: bool,
     outcome: Outcome,
     error: Option<ErrorKind>,
 ) {
     if download {
+        if entry != Entry::Download {
+            edges.started_tasks.fetch_add(1, Relaxed);
+        }
         edges.active_tasks.fetch_sub(1, Relaxed);
         let counter = match outcome {
             Outcome::Completed => &edges.completed_tasks,
