@@ -1,3 +1,4 @@
+use crate::DecisionReason;
 use http::{HeaderMap, HeaderValue, header::*};
 use std::ops::Range;
 
@@ -11,6 +12,17 @@ fn number(s: &str) -> Option<u64> {
     s.bytes()
         .all(|b| b.is_ascii_digit())
         .then(|| s.parse().ok())?
+}
+
+pub(crate) fn unsatisfied_size(headers: &HeaderMap) -> Option<u64> {
+    let (unit, value) = single(headers, CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    number(value.strip_prefix("*/")?)
 }
 
 enum Requested {
@@ -90,8 +102,8 @@ fn accepts_identity(headers: &HeaderMap) -> Option<bool> {
     Some(identity.or(wildcard).unwrap_or(true))
 }
 
-pub(crate) fn eligible(headers: &HeaderMap) -> bool {
-    ![
+pub(super) fn ineligible_reason(headers: &HeaderMap) -> Option<DecisionReason> {
+    if [
         IF_MATCH,
         IF_NONE_MATCH,
         IF_MODIFIED_SINCE,
@@ -100,8 +112,15 @@ pub(crate) fn eligible(headers: &HeaderMap) -> bool {
     ]
     .iter()
     .any(|key| headers.contains_key(key))
-        && (!headers.contains_key(RANGE) || parse(headers).is_some())
-        && accepts_identity(headers) == Some(true)
+    {
+        Some(DecisionReason::RequestConditions)
+    } else if headers.contains_key(RANGE) && parse(headers).is_none() {
+        Some(DecisionReason::RequestRange)
+    } else if accepts_identity(headers) != Some(true) {
+        Some(DecisionReason::Encoding)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn payload_size(headers: &HeaderMap, expected: Range<u64>) -> Option<u64> {
@@ -147,16 +166,33 @@ pub(crate) fn payload_size(headers: &HeaderMap, expected: Range<u64>) -> Option<
 }
 
 pub(crate) fn validate(headers: &HeaderMap, expected: Range<u64>) -> Option<(u64, HeaderValue)> {
-    Some((payload_size(headers, expected)?, strong_etag(headers)?))
+    Some((payload_size(headers, expected)?, validator(headers).ok()?))
 }
 
-pub(crate) fn strong_etag(headers: &HeaderMap) -> Option<HeaderValue> {
-    let tag = single(headers, ETAG)?;
-    let opaque = tag.as_bytes().strip_prefix(b"\"")?.strip_suffix(b"\"")?;
-    opaque
-        .iter()
-        .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
-        .then(|| tag.clone())
+pub(super) fn validator(headers: &HeaderMap) -> Result<HeaderValue, DecisionReason> {
+    use DecisionReason::*;
+    let tag = single(headers, ETAG).ok_or(if headers.contains_key(ETAG) {
+        IncompatibleResponse
+    } else {
+        MissingValidator
+    })?;
+    let raw = tag.as_bytes();
+    let opaque = raw.strip_prefix(b"W/").unwrap_or(raw);
+    let valid = opaque
+        .strip_prefix(b"\"")
+        .and_then(|opaque| opaque.strip_suffix(b"\""))
+        .is_some_and(|opaque| {
+            opaque
+                .iter()
+                .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+        });
+    if !valid {
+        Err(IncompatibleResponse)
+    } else if raw.starts_with(b"W/") {
+        Err(WeakValidator)
+    } else {
+        Ok(tag.clone())
+    }
 }
 
 #[cfg(test)]
@@ -193,15 +229,18 @@ mod tests {
             "bytes=-",
         ] {
             h.insert(RANGE, spec.parse().unwrap());
-            assert!(!eligible(&h));
+            assert_eq!(ineligible_reason(&h), Some(DecisionReason::RequestRange));
         }
         h.insert(RANGE, "bytes=1-".parse().unwrap());
-        assert!(eligible(&h));
+        assert_eq!(ineligible_reason(&h), None);
         h.append(RANGE, "bytes=3-".parse().unwrap());
-        assert!(!eligible(&h));
+        assert_eq!(ineligible_reason(&h), Some(DecisionReason::RequestRange));
         h.remove(RANGE);
         h.insert(IF_RANGE, "\"v\"".parse().unwrap());
-        assert!(!eligible(&h));
+        assert_eq!(
+            ineligible_reason(&h),
+            Some(DecisionReason::RequestConditions)
+        );
     }
 
     #[test]
@@ -215,7 +254,7 @@ mod tests {
             ("identity;q=2", false),
         ] {
             h.insert(ACCEPT_ENCODING, value.parse().unwrap());
-            assert_eq!(eligible(&h), ok);
+            assert_eq!(ineligible_reason(&h).is_none(), ok);
         }
     }
 
