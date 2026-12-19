@@ -1,6 +1,6 @@
 //! One ordered upstream writer, independent readers of its flushed prefix.
-use crate::share_policy;
-use anyhow::{Result, ensure};
+use crate::{share_policy, stats::model::ErrorKind};
+use anyhow::{Context, Result, ensure};
 use bkmsd_core::{Body, Engine};
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
@@ -34,11 +34,13 @@ struct Spool {
     demand: watch::Sender<u64>,
     _reservation: OwnedSemaphorePermit,
     private: Mutex<Option<(Bytes, Body)>>,
+    stats: Option<bkmsd_core::Stats>,
 }
 
 #[derive(Clone)]
 enum State {
     Pending,
+    Failed(Option<(Arc<Spool>, u64)>, crate::stats::model::ErrorKind),
     Bypass,
     Ready(Arc<Spool>, u64),
     Private(Arc<Spool>, u64, bkmsd_core::Sharing),
@@ -83,9 +85,21 @@ impl Pool {
         })
     }
 
-    pub async fn forward(&self, engine: &Engine, req: Request<Incoming>) -> Result<Response<Body>> {
+    pub async fn forward(
+        &self,
+        engine: &Engine,
+        req: Request<Incoming>,
+        task: &crate::stats::collector::Task,
+    ) -> Result<Response<Body>> {
+        let passthrough = |req| async move {
+            if task.tracked() {
+                engine.forward_tracked(req, task.stats()).await
+            } else {
+                engine.forward(req).await
+            }
+        };
         let Some(key) = share_policy::key(&req).filter(|_| req.body().is_end_stream()) else {
-            return engine.forward(req).await;
+            return passthrough(req).await;
         };
         let (mut rx, original) = {
             let mut active = self.active.lock().unwrap();
@@ -107,34 +121,66 @@ impl Pool {
                 let engine = engine.clone().with_share_policy(share_policy::cacheable);
                 let uri = req.uri().clone();
                 let headers = req.headers().clone();
+                let stats = task.tracked().then(|| task.stats());
+                let lifetime = task.flight_lifetime();
                 let (send, original) = oneshot::channel();
                 tokio::spawn(async move {
+                    let tracked = stats.clone();
                     // Every waiting request and streaming body owns one receiver.
                     // An upstream error closes the channel, never replays the prefix.
                     tokio::select! {
                         _ = flight.tx.closed() => {}
-                        _ = async {
-                            let res = engine.get(uri, headers).await?;
-                            flight.publish(res, send).await
-                        } => {}
+                        result = async {
+                            let res = match stats {
+                                Some(stats) => engine.get_tracked(uri, headers, stats).await?,
+                                None => engine.get(uri, headers).await?,
+                            };
+                            flight.publish(res, send, lifetime).await
+                        } => {
+                            if let Err(error) = result {
+                                let fallback = if tracked.as_ref().is_some_and(|stats| stats.observation().segments > 0) {
+                                    ErrorKind::Segment
+                                } else if error.is::<std::io::Error>() {
+                                    ErrorKind::Io
+                                } else {
+                                    ErrorKind::Connection
+                                };
+                                let reason = ErrorKind::classify(&error, fallback);
+                                flight.tx.send_modify(|state| {
+                                    let prefix = match state {
+                                        State::Ready(spool, offset) => Some((spool.clone(), *offset)),
+                                        _ => None,
+                                    };
+                                    *state = State::Failed(prefix, reason);
+                                });
+                            }
+                        }
                     }
                 });
                 (rx, Some(original))
             }
         };
         let state = rx.wait_for(|s| !matches!(s, State::Pending)).await?.clone();
-        if let State::Ready(spool, _) | State::Private(spool, ..) = state {
+        if let State::Failed(None, error) = state {
+            return Err(error.into());
+        }
+        if let State::Ready(spool, _)
+        | State::Private(spool, ..)
+        | State::Failed(Some((spool, _)), _) = state
+        {
             let counters = if original.is_none() {
                 self.reporter.0.clone()
             } else {
                 None
             };
-            return spool.response(rx, counters).await;
+            return spool
+                .response(rx, counters, original.is_some(), task.suffix_stats())
+                .await;
         }
         // Non-shareable metadata: only the initiator may use the original response.
         match original {
             Some(res) => Ok(res.await?),
-            None => engine.forward(req).await,
+            None => passthrough(req).await,
         }
     }
 }
@@ -144,6 +190,7 @@ impl Flight {
         &self,
         res: Response<Body>,
         original: oneshot::Sender<Response<Body>>,
+        lifetime: Option<Arc<crate::stats::collector::Tracked>>,
     ) -> Result<()> {
         let reserved = share_policy::length(&res).and_then(|len| {
             if res
@@ -178,7 +225,9 @@ impl Flight {
             let writer = file.reopen()?;
             std::io::Result::Ok((file, writer))
         })
-        .await??;
+        .await
+        .context(ErrorKind::Io)?
+        .context(ErrorKind::Io)?;
         let mut writer = writer;
         let (parts, mut body) = res.into_parts();
         let (demand, mut requested) = watch::channel(0);
@@ -189,6 +238,7 @@ impl Flight {
             demand,
             _reservation: permit,
             private: Mutex::new(None),
+            stats: parts.extensions.get::<bkmsd_core::Stats>().cloned(),
         });
         let mut end = 0;
         loop {
@@ -207,7 +257,14 @@ impl Flight {
                 // One reader owns the original suffix. Others resume at the
                 // same validated offset without sharing or replaying bytes.
                 self.unregister();
-                *spool.private.lock().unwrap() = Some((data, body));
+                let guarded = async_stream::try_stream! {
+                    let _lifetime = lifetime;
+                    while let Some(frame) = body.frame().await {
+                        yield frame?;
+                    }
+                };
+                *spool.private.lock().unwrap() =
+                    Some((data, StreamBody::new(guarded).boxed_unsync()));
                 self.tx
                     .send_replace(State::Private(spool, end, gate.clone()));
                 return Ok(());
@@ -220,7 +277,9 @@ impl Flight {
                 writer.write_all(&data)?;
                 Ok::<_, std::io::Error>(writer)
             })
-            .await??;
+            .await
+            .context(ErrorKind::Io)?
+            .context(ErrorKind::Io)?;
             if end < len {
                 self.tx.send_replace(State::Ready(spool.clone(), end));
             } else {
@@ -240,14 +299,22 @@ impl Spool {
         self: Arc<Self>,
         mut rx: watch::Receiver<State>,
         counters: Option<Arc<crate::telemetry::Counters>>,
+        original: bool,
+        suffix: Option<bkmsd_core::Stats>,
     ) -> Result<Response<Body>> {
         let source = self.clone();
-        let mut file = File::from_std(spawn_blocking(move || source.file.reopen()).await??);
+        let mut file = File::from_std(
+            spawn_blocking(move || source.file.reopen())
+                .await
+                .context(ErrorKind::Io)?
+                .context(ErrorKind::Io)?,
+        );
         let headers = self.headers.clone();
+        let stats = original.then(|| self.stats.clone()).flatten();
         let stream = async_stream::try_stream! {
             let mut pos = 0;
             while pos < self.len {
-                let state = rx.wait_for(|s| matches!(s, State::Ready(_, end) if *end > pos) || matches!(s, State::Private(..))).await.map(|s| s.clone())?;
+                let state = rx.wait_for(|s| matches!(s, State::Ready(_, end) if *end > pos) || matches!(s, State::Private(..) | State::Failed(..))).await.map(|s| s.clone())?;
                 let end = match state {
                     State::Ready(_, end) => end,
                     State::Private(_, end, _) if pos < end => end,
@@ -256,19 +323,26 @@ impl Spool {
                         let mut body = if let Some((first, body)) = original {
                             yield Frame::data(first);
                             body
+                        } else if let Some(stats) = &suffix {
+                            gate.private_suffix_tracked(end, stats.clone())
                         } else {
                             gate.private_suffix(end)
                         };
                         while let Some(frame) = body.frame().await {
-                            yield frame?;
+                            yield frame.map_err(|error| {
+                                let kind = ErrorKind::classify(&error, ErrorKind::Segment);
+                                error.context(kind)
+                            })?;
                         }
                         break;
                     }
+                    State::Failed(Some((_, end)), _) if pos < end => end,
+                    State::Failed(_, error) => Err(error)?,
                     _ => unreachable!(),
                 };
                 while pos < end {
                     let mut buf = vec![0; (end - pos).min(65536) as usize];
-                    file.read_exact(&mut buf).await?;
+                    file.read_exact(&mut buf).await.context(ErrorKind::Io)?;
                     if let Some(stats) = &counters {
                         stats.shared_bytes.fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -284,6 +358,13 @@ impl Spool {
         };
         let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
         *response.headers_mut() = headers;
+        if let Some(stats) = stats {
+            response.extensions_mut().insert(stats);
+        } else if !original {
+            response
+                .extensions_mut()
+                .insert(crate::stats::model::Method::Shared);
+        }
         Ok(response)
     }
 }
@@ -311,7 +392,8 @@ mod tests {
                     .boxed_unsync(),
             )
             .unwrap();
-        let writer = tokio::spawn(async move { flight.publish(res, oneshot::channel().0).await });
+        let writer =
+            tokio::spawn(async move { flight.publish(res, oneshot::channel().0, None).await });
         let state = rx
             .wait_for(|s| matches!(s, State::Ready(..)))
             .await
@@ -322,11 +404,15 @@ mod tests {
         };
         let mut other = spool
             .clone()
-            .response(rx.clone(), None)
+            .response(rx.clone(), None, true, None)
             .await
             .unwrap()
             .into_body();
-        let mut reader = spool.response(rx, None).await.unwrap().into_body();
+        let mut reader = spool
+            .response(rx, None, false, None)
+            .await
+            .unwrap()
+            .into_body();
         assert_eq!(pool.budget.available_permits(), 0);
         for body in [&mut reader, &mut other] {
             let prefix = body.frame().await.unwrap().unwrap().into_data().unwrap();

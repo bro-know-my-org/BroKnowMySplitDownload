@@ -1,16 +1,24 @@
 use super::counters::Counters;
 use super::{
     config::Settings,
+    delivery::{Delivery, Slot},
     model::*,
 };
-use bkmsd_core::Stats;
+use anyhow::Error;
+use bkmsd_core::{Body, Stats};
+use bytes::Bytes;
+use http::{Response, StatusCode, header};
+use http_body_util::BodyExt;
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use std::{
     collections::{BTreeMap, VecDeque},
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
+    task::{Context, Poll},
     time::Instant,
 };
 
@@ -362,6 +370,18 @@ impl Task {
             .is_some_and(|task| task.live.data.lock().unwrap().1.observation().segments > 0)
     }
 
+    pub(crate) fn flight_lifetime(&self) -> Option<Arc<Tracked>> {
+        self.0.clone()
+    }
+
+    pub(crate) fn suffix_stats(&self) -> Option<Stats> {
+        self.0.as_ref().map(|task| {
+            let stats = Stats::default();
+            *task.live.suffix.lock().unwrap() = Some(stats.clone());
+            stats
+        })
+    }
+
     pub fn stats(&self) -> Stats {
         self.0
             .as_ref()
@@ -488,6 +508,87 @@ impl Task {
         }
     }
 
+    fn slot(&self, delivery: &Delivery) -> Option<Arc<Slot>> {
+        let live = self.0.as_ref().map(|task| task.live.clone());
+        let counts = self
+            .0
+            .as_ref()
+            .map(|task| task.collector.counts.clone())
+            .or_else(|| self.1.as_ref().map(|overflow| overflow.counts.clone()))?;
+        delivery.observe(Box::new(move |bytes| {
+            if let Some(live) = &live {
+                live.delivered.fetch_add(bytes, Relaxed);
+            }
+            counts.edges.client_received_bytes.fetch_add(bytes, Relaxed);
+        }))
+    }
+
+    pub fn response(
+        mut self,
+        mut response: Response<Body>,
+        body_allowed: bool,
+        delivery: &Delivery,
+    ) -> Response<Body> {
+        if !self.collecting() {
+            return response;
+        }
+        if let Some(source) = response.extensions().get::<Stats>() {
+            self.set_stats(source.clone(), false);
+            if let Some(overflow) = &self.1 {
+                *overflow.observed.lock().unwrap() = Some(source.clone());
+            }
+            self.set_method(if source.decision == "parallel" {
+                Method::Segmented
+            } else {
+                Method::Stream
+            });
+        } else {
+            self.set_method(
+                response
+                    .extensions()
+                    .get::<Method>()
+                    .copied()
+                    .unwrap_or(Method::Stream),
+            );
+        }
+        let status = response.status();
+        let length = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse().ok());
+        self.size(length, 0);
+        if let Some(task) = &self.0
+            && let Some(total) = response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()?.rsplit_once('/')?.1.parse().ok())
+        {
+            task.live.data.lock().unwrap().0.object_bytes = Some(total);
+        }
+        let error = ErrorKind::response(status);
+        let slot = self.slot(delivery);
+        if !body_allowed
+            || status == StatusCode::NO_CONTENT
+            || status == StatusCode::NOT_MODIFIED
+            || response.body().is_end_stream()
+            || length == Some(0)
+        {
+            finish_delivery(&mut self, slot.as_ref(), error);
+        } else {
+            response = response.map(|inner| {
+                ObservedBody {
+                    inner,
+                    task: self,
+                    remaining: length,
+                    error,
+                    slot,
+                    sealed: false,
+                }
+                .boxed_unsync()
+            });
+        }
+        response
+    }
 }
 
 impl Drop for Task {
@@ -625,5 +726,95 @@ fn finish_edges(
     }
     if error.is_some() {
         edges.errors.fetch_add(1, Relaxed);
+    }
+}
+
+struct ObservedBody {
+    inner: Body,
+    task: Task,
+    remaining: Option<u64>,
+    error: Option<ErrorKind>,
+    slot: Option<Arc<Slot>>,
+    sealed: bool,
+}
+
+fn finish_delivery(task: &mut Task, slot: Option<&Arc<Slot>>, error: Option<ErrorKind>) {
+    if let Some(slot) = slot {
+        slot.finish(std::mem::take(task), error);
+    } else {
+        task.finish(error);
+    }
+}
+
+impl ObservedBody {
+    fn seal(&mut self) {
+        if !self.sealed {
+            self.sealed = true;
+            finish_delivery(&mut self.task, self.slot.as_ref(), self.error);
+        }
+    }
+}
+
+impl HttpBody for ObservedBody {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        match &frame {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let bytes = data.len() as u64;
+                    if let Some(slot) = &self.slot {
+                        slot.buffer(bytes);
+                    }
+                    if let Some(remaining) = &mut self.remaining {
+                        *remaining = remaining.saturating_sub(bytes);
+                    }
+                }
+                if frame.is_trailers() {
+                    self.seal();
+                }
+            }
+            Some(Err(error)) => {
+                let fallback = if self.task.has_segments() {
+                    ErrorKind::Segment
+                } else {
+                    ErrorKind::Io
+                };
+                self.task.finish(Some(ErrorKind::classify(error, fallback)));
+                self.sealed = true;
+                if let Some(slot) = &self.slot {
+                    slot.abort();
+                }
+            }
+            None => {
+                self.seal();
+            }
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for ObservedBody {
+    fn drop(&mut self) {
+        if self.remaining == Some(0) || self.inner.is_end_stream() {
+            self.seal();
+        } else if !self.sealed
+            && let Some(slot) = &self.slot
+        {
+            slot.abort();
+        }
     }
 }

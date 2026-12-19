@@ -1,4 +1,11 @@
 use crate::share::Pool;
+use crate::{
+    stats::{
+        delivery::Delivery,
+        model::{Entry, ErrorKind},
+    },
+    telemetry::Reporter,
+};
 use std::{convert::Infallible, net::SocketAddr};
 
 use anyhow::{Result, ensure};
@@ -19,9 +26,10 @@ pub async fn serve(
     stop: crate::lifecycle::Shutdown,
 ) -> Result<()> {
     let listener = TcpListener::bind(listen).await?;
-    eprintln!("Listening on http://{}", listener.local_addr()?);
-    reporter.listening();
-    run(engine, listener, upstream, pool, stop).await
+    let address = listener.local_addr()?;
+    eprintln!("Listening on http://{address}");
+    reporter.listen(address);
+    run(engine, listener, upstream, pool, stop, reporter.clone()).await
 }
 
 async fn run(
@@ -30,6 +38,7 @@ async fn run(
     upstream: Uri,
     pool: Option<Pool>,
     stop: crate::lifecycle::Shutdown,
+    reporter: Reporter,
 ) -> Result<()> {
     crate::lifecycle::accept(listener, stop, |socket, mut stop| {
         // Keep loopback queuing from masking a paused progressive reader.
@@ -40,9 +49,23 @@ async fn run(
         let pool = pool.clone();
         let engine = engine.clone();
         let upstream = upstream.clone();
+        let reporter = reporter.clone();
         async move {
-            let service = service_fn(|request| route(&engine, &upstream, request, pool.as_ref()));
-            let conn = http1::Builder::new().serve_connection(TokioIo::new(socket), service);
+            let _connection = reporter.connection();
+            let delivery = Delivery::new(reporter.0.is_some());
+            let service = service_fn(|request| {
+                route(
+                    &engine,
+                    &upstream,
+                    request,
+                    pool.as_ref(),
+                    &reporter,
+                    Entry::Serve,
+                    &delivery,
+                )
+            });
+            let conn = http1::Builder::new()
+                .serve_connection(TokioIo::new(delivery.wrap(socket)), service);
             tokio::pin!(conn);
             tokio::select! {
                 _ = &mut conn => {}
@@ -117,7 +140,15 @@ pub(crate) async fn handle(
     origin: &Uri,
     request: Request<Incoming>,
 ) -> Result<Response<Either<Body, Empty<Bytes>>>, Infallible> {
-    route(engine, origin, request, None).await
+    route(
+        engine,
+        origin,
+        request,
+        None,
+        &Reporter::default(),
+        Entry::Https,
+        &Delivery::default(),
+    ).await
 }
 
 async fn route(
@@ -125,29 +156,61 @@ async fn route(
     origin: &Uri,
     mut request: Request<Incoming>,
     pool: Option<&Pool>,
+    reporter: &Reporter,
+    entry: Entry,
+    delivery: &Delivery,
 ) -> Result<Response<Either<Body, Empty<Bytes>>>, Infallible> {
+    let body_allowed = request.method() != Method::HEAD;
+    let mut task = reporter.task(
+        entry,
+        origin.host(),
+        request.uri().path().rsplit('/').next(),
+        request.method() == Method::GET,
+    );
     let status = match map_request(origin, &mut request) {
-        Err(status) => status,
+        Err(status) => {
+            task.finish(Some(ErrorKind::InvalidRequest));
+            status
+        }
         Ok(()) => {
             let result = match pool {
-                Some(pool) => pool.forward(engine, request).await,
+                Some(pool) => pool.forward(engine, request, &task).await,
+                None if task.tracked() => engine.forward_tracked(request, task.stats()).await,
                 None => engine.forward(request).await,
             };
             match result {
                 Ok(response) if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
-                    return Ok(response.map(Either::Left));
+                    return Ok(task
+                        .response(response, body_allowed, delivery)
+                        .map(Either::Left));
                 }
-                _ => StatusCode::BAD_GATEWAY,
+                result => {
+                    let fallback = if task.has_segments() {
+                        ErrorKind::Segment
+                    } else {
+                        ErrorKind::Connection
+                    };
+                    task.finish(Some(
+                        result.err().as_ref().map_or(ErrorKind::Http, |error| {
+                            ErrorKind::classify(error, fallback)
+                        }),
+                    ));
+                    StatusCode::BAD_GATEWAY
+                }
             }
         }
     };
+    Ok(rejection(status))
+}
+
+pub(crate) fn rejection(status: StatusCode) -> Response<Either<Body, Empty<Bytes>>> {
     let mut response = Response::new(Either::Right(Empty::new()));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONNECTION,
         header::HeaderValue::from_static("close"),
     );
-    Ok(response)
+    response
 }
 
 #[cfg(test)]
@@ -227,6 +290,7 @@ mod tests {
             upstream,
             None,
             stop,
+            Reporter::default(),
         ));
         timeout(Duration::from_secs(5), async {
             let mut client = TcpStream::connect(addr).await?;

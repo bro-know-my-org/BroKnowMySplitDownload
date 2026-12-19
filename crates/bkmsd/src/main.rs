@@ -138,6 +138,7 @@ struct Settings {
     download: DownloadSettings,
     proxy: ProxySettings,
     forward: forward::Options,
+    stats: stats::config::Settings,
 }
 
 #[derive(Default, Deserialize)]
@@ -225,7 +226,7 @@ impl Cli {
             Command::Download { concurrency, .. }
             | Command::Forward { concurrency, .. }
             | Command::Serve { concurrency, .. } => *concurrency,
-            Command::Ca { .. } | Command::Bench { .. } | Command::CachePrune { .. } => None,
+            _ => None,
         };
         config.concurrency = concurrency
             .or(settings.concurrency)
@@ -249,7 +250,7 @@ impl Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut cli = Cli::parse();
-    let settings: Settings = match &cli.config {
+    let mut settings: Settings = match &cli.config {
         Some(path) => {
             let input = std::fs::read_to_string(path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
@@ -274,8 +275,9 @@ async fn main() -> Result<()> {
         }
         None => Settings::default(),
     };
+    settings.stats.validate(cli.config.as_deref())?;
     if let Command::Forward { options, .. } = &mut cli.command {
-        options.merge(settings.forward, cli.config.as_deref());
+        options.merge(std::mem::take(&mut settings.forward), cli.config.as_deref());
     }
     let config = cli.engine_config(settings.download)?;
     let reporting = download::Reporting {
@@ -304,20 +306,20 @@ async fn main() -> Result<()> {
     };
     let (shutdown, stop) = tokio::sync::watch::channel(());
     let seconds = match &cli.command {
-        Command::Serve {
-            check: false,
-            stats_secs,
-            ..
-        } => stats_secs.or(settings.proxy.stats_secs),
-        Command::Forward {
-            check: false,
-            options,
-            ..
-        } => options.stats_secs,
+        Command::Serve { stats_secs, .. } => stats_secs.or(settings.proxy.stats_secs),
+        Command::Forward { options, .. } => options.stats_secs,
         _ => None,
     }
     .unwrap_or_default();
-    let reporter = telemetry::Reporter::new(seconds > 0)?;
+    if seconds != 0 && settings.stats.mode == stats::model::Mode::Off {
+        bail!("--stats-secs requires stats.mode basic or detailed");
+    }
+    let entry = match &cli.command {
+        Command::Forward { check: false, .. } => Some(stats::model::Entry::Forward),
+        Command::Serve { check: false, .. } => Some(stats::model::Entry::Serve),
+        _ => None,
+    };
+    let reporter = telemetry::Reporter::new(seconds > 0, settings.stats, entry);
     let task = execute(
         cli.command,
         config,
@@ -326,6 +328,28 @@ async fn main() -> Result<()> {
         stop,
         &reporter,
     );
+    let result = run_command(
+        task,
+        termination,
+        shutdown,
+        &reporter,
+        seconds,
+        serving,
+        pruning,
+    )
+    .await;
+    result
+}
+
+async fn run_command(
+    task: impl Future<Output = Result<()>>,
+    termination: impl Future<Output = ()>,
+    shutdown: tokio::sync::watch::Sender<()>,
+    reporter: &telemetry::Reporter,
+    seconds: u32,
+    serving: bool,
+    pruning: bool,
+) -> Result<()> {
     tokio::pin!(task);
     let reason = tokio::select! {
         _ = reporter.periodic(seconds) => unreachable!(),
