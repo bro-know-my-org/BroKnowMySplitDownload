@@ -36,6 +36,10 @@ pub struct Observation {
     pub segments: u64,
     /// Maximum overlapping segment send attempts, including their body reads.
     pub peak_concurrency: u64,
+    #[serde(default)]
+    pub current_concurrency: u64,
+    #[serde(default)]
+    pub probe_payload_bytes: u64,
     pub segment_bytes: u64,
     pub retry_bytes: u64,
     pub discarded_segment_bytes: u64,
@@ -52,6 +56,7 @@ pub(super) struct Tracker {
     active: AtomicU64,
     peak_concurrency: AtomicU64,
     pub segment_bytes: AtomicU64,
+    pub probe_payload_bytes: AtomicU64,
     pub accepted_segment_bytes: AtomicU64,
     pub retry_bytes: AtomicU64,
     pub discarded_segment_bytes: AtomicU64,
@@ -68,6 +73,7 @@ impl Default for Tracker {
             active: Default::default(),
             peak_concurrency: Default::default(),
             segment_bytes: Default::default(),
+            probe_payload_bytes: Default::default(),
             accepted_segment_bytes: Default::default(),
             retry_bytes: Default::default(),
             discarded_segment_bytes: Default::default(),
@@ -81,12 +87,15 @@ impl Tracker {
         let retry = self.retry_bytes.load(Relaxed);
         let discarded = self.discarded_segment_bytes.load(Relaxed);
         let segment_bytes = self.segment_bytes.load(Relaxed);
+        let current_concurrency = self.active.load(Relaxed);
         Observation {
             reason: *self.reason.lock().unwrap(),
             probe_millis: self.probe_millis.get().copied(),
             first_byte_millis: self.first_byte_millis.get().copied(),
             segments: self.segments.load(Relaxed),
-            peak_concurrency: self.peak_concurrency.load(Relaxed),
+            peak_concurrency: self.peak_concurrency.load(Relaxed).max(current_concurrency),
+            current_concurrency,
+            probe_payload_bytes: self.probe_payload_bytes.load(Relaxed),
             segment_bytes,
             retry_bytes: retry.min(segment_bytes),
             discarded_segment_bytes: if finished {

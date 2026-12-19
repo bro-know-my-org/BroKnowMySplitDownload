@@ -217,6 +217,11 @@ impl Stats {
                 t.retry_bytes.fetch_add(bytes, Relaxed);
             }
         }
+        if matches!(kind, Upstream::Probe)
+            && let Some(t) = self.tracker()
+        {
+            t.probe_payload_bytes.fetch_add(bytes, Relaxed);
+        }
     }
 
     fn observe_connection(&self, info: &HttpInfo) {
