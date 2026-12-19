@@ -10,9 +10,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod analytics;
 mod query;
 mod rollup;
 
+pub use query::{Acceleration, DomainRow, Filter, Sort, TaskSummary};
 
 const SCHEMA_VERSION: i64 = 1;
 const DAY: i64 = 86_400;
@@ -358,6 +360,7 @@ impl Store {
         let latest = now.max(maintained_at);
         rollup::add(&tx, &metrics, latest)?;
         query::insert_tasks(&tx, &tasks)?;
+        analytics::insert(&tx, &tasks)?;
         if latest.saturating_sub(maintained_at) >= 3600 {
             prune(&tx, batch.retention, latest)?;
             tx.execute("UPDATE state SET maintained_at = ?1 WHERE id = 1", [latest])?;
@@ -408,6 +411,10 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM metrics WHERE start < ?2 AND end > ?1",
+            params![from, to],
+        )?;
+        tx.execute(
+            "DELETE FROM analytics WHERE start < ?2 AND start + 900 > ?1",
             params![from, to],
         )?;
         vacuum(&tx)?;
@@ -478,6 +485,7 @@ fn initialize(conn: &mut Connection) -> Result<()> {
                 })?;
                 ensure!(objects == 0, "existing database has no BKMSD schema");
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(analytics::SCHEMA)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             version => check_version(version)?,
@@ -593,6 +601,7 @@ fn trim_to_budget(conn: &Connection, max_pages: i64) -> Result<bool> {
         "DELETE FROM domain_history WHERE rowid IN
             (SELECT rowid FROM domain_history ORDER BY ended_at LIMIT 128)",
         "DELETE FROM tasks WHERE id IN (SELECT id FROM tasks ORDER BY ended_at, id LIMIT 128)",
+        "DELETE FROM analytics WHERE start IN (SELECT DISTINCT start FROM analytics ORDER BY start LIMIT 128)",
         "DELETE FROM metrics WHERE (tier, start) IN
             (SELECT tier, start FROM metrics ORDER BY start LIMIT 128)",
     ] {
@@ -617,4 +626,91 @@ fn vacuum(conn: &Connection) -> Result<()> {
     let mut rows = stmt.query([])?;
     while rows.next()?.is_some() {}
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::model::{Method, Outcome};
+
+    #[test]
+    fn retry_and_clear_keep_unrelated_late_traffic_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traffic.sqlite3");
+        let mut first = Store::writer(&path, 8).unwrap();
+        let mut second = Store::writer(&path, 8).unwrap();
+        let at = now().unwrap().div_euclid(900) * 900 - 1800;
+        let mut batch = first
+            .batch(first.generation().unwrap(), Retention::default())
+            .unwrap();
+        batch.metrics = vec![
+            MetricSample {
+                since_millis: at * 1000,
+                at_millis: at * 1000,
+                delta: Metrics {
+                    upstream_bytes: 7,
+                    ..Default::default()
+                },
+            },
+            MetricSample {
+                since_millis: (at + 900) * 1000,
+                at_millis: (at + 900) * 1000,
+                delta: Metrics {
+                    upstream_bytes: 13,
+                    ..Default::default()
+                },
+            },
+        ];
+        batch.tasks = vec![
+            TaskRecord {
+                started_at: at - 1,
+                ended_at: at,
+                domain: Some("removed.example".into()),
+                download: true,
+                detailed: true,
+                ..Default::default()
+            },
+            TaskRecord {
+                started_at: at + 899,
+                ended_at: at + 900,
+                domain: Some("retained.example".into()),
+                download: true,
+                detailed: true,
+                ..Default::default()
+            },
+        ];
+        second
+            .clear(Span {
+                from: Some(at),
+                to: Some(at + 900),
+            })
+            .unwrap();
+        assert_eq!(first.write(&batch).unwrap(), WriteOutcome::Applied);
+        assert_eq!(first.write(&batch).unwrap(), WriteOutcome::Duplicate);
+        let late = first.history(&Filter::default()).unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].domain.as_deref(), Some("retained.example"));
+        assert_eq!(first.totals(Span::default()).unwrap().upstream_bytes, 13);
+    }
+
+    #[test]
+    fn basic_mode_persists_aggregate_observations_without_task_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traffic.sqlite3");
+        let mut db = Store::writer(&path, 8).unwrap();
+        let mut batch = db.batch(0, Retention::default()).unwrap();
+        let at = now().unwrap();
+        batch.tasks = vec![TaskRecord {
+            started_at: at,
+            ended_at: at,
+            method: Method::Segmented,
+            outcome: Outcome::Completed,
+            download: true,
+            ..Default::default()
+        }];
+        db.write(&batch).unwrap();
+        assert!(db.history(&Filter::default()).unwrap().is_empty());
+        let acceleration = db.acceleration(&Filter::default()).unwrap();
+        assert_eq!(acceleration.totals.accelerated_downloads, 1);
+    }
 }
