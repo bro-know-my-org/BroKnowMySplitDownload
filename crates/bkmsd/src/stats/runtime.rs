@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -26,7 +26,7 @@ const UNINITIALIZED: i64 = -1;
 pub struct Runtime {
     stop: Option<oneshot::Sender<()>>,
     sampling: Option<JoinHandle<bool>>,
-    ipc: Option<JoinHandle<()>>,
+    ipc: Option<(watch::Sender<bool>, JoinHandle<()>)>,
 }
 
 impl Runtime {
@@ -43,23 +43,37 @@ impl Runtime {
             collector.set_storage(StorageState::Unavailable);
             return runtime;
         };
-        if collector.entry() != Entry::Download {
+        {
             let root = root.clone();
             let stats = collector.clone();
-            runtime.ipc = Some(tokio::spawn(async move {
+            let (stop, mut stopping) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                if stats.entry() == Entry::Download {
+                    // Avoid creating a registration for short, noninteractive downloads.
+                    if pause_ipc(&mut stopping, stats.settings.sample_secs).await {
+                        return;
+                    }
+                }
                 loop {
                     let prepared = tokio::task::spawn_blocking({
                         let root = root.clone();
                         move || paths::prepare_dir(&root, true)
                     })
                     .await;
+                    if *stopping.borrow() {
+                        return;
+                    }
                     if matches!(prepared, Ok(Ok(true))) {
                         let stats = stats.clone();
-                        let _ = super::ipc::serve(&root, move || stats.snapshot()).await;
+                        let _ =
+                            super::ipc::serve(&root, &mut stopping, move || stats.snapshot()).await;
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if pause_ipc(&mut stopping, 2).await {
+                        return;
+                    }
                 }
-            }));
+            });
+            runtime.ipc = Some((stop, task));
         }
         if collector.settings.mode == Mode::Off {
             collector.set_storage(StorageState::Disabled);
@@ -86,6 +100,10 @@ impl Runtime {
     }
 
     pub async fn finish(mut self) {
+        if let Some((stop, ipc)) = self.ipc.take() {
+            let _ = stop.send(true);
+            let _ = ipc.await;
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -102,6 +120,14 @@ impl Runtime {
     }
 }
 
+async fn pause_ipc(stopping: &mut watch::Receiver<bool>, seconds: u64) -> bool {
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|&stop| stop) => true,
+        _ = tokio::time::sleep(Duration::from_secs(seconds)) => false,
+    }
+}
+
 async fn report(message: &'static str) {
     let (sent, done) = oneshot::channel();
     let _ = thread::Builder::new().spawn(move || {
@@ -114,9 +140,7 @@ async fn report(message: &'static str) {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        if let Some(ipc) = self.ipc.take() {
-            ipc.abort();
-        }
+        // Dropping the watch sender also shuts down IPC.
         if let Some(sampling) = self.sampling.take() {
             sampling.abort();
         }
@@ -229,7 +253,9 @@ fn write(
             }
         }
         if let Some(done) = save.done {
+            drop(store.take());
             let _ = done.send(saved);
+            break;
         }
     }
 }

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -60,7 +61,23 @@ impl Drop for Serving {
 
 pub async fn serve(
     root: &Path,
+    stopping: &mut watch::Receiver<bool>,
     snapshot: impl Fn() -> Snapshot + Send + Sync + 'static,
+) -> anyhow::Result<()> {
+    serve_with_publisher(root, stopping, snapshot, publish).await
+}
+
+fn publish(temporary: tempfile::TempPath, path: &Path) -> io::Result<()> {
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)
+}
+
+async fn serve_with_publisher(
+    root: &Path,
+    stopping: &mut watch::Receiver<bool>,
+    snapshot: impl Fn() -> Snapshot + Send + Sync + 'static,
+    publish: impl FnOnce(tempfile::TempPath, &Path) -> io::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(root.is_absolute(), "stats IPC root must be absolute");
     anyhow::ensure!(
@@ -85,6 +102,9 @@ pub async fn serve(
         Ok((root, temporary, id))
     })
     .await??;
+    if *stopping.borrow() || stopping.has_changed().is_err() {
+        return Ok(());
+    }
     let endpoint = transport::Endpoint::new(&root, &id);
     let path = root.join(format!("{id}{REGISTRY_SUFFIX}"));
     let mut listener = endpoint.listen()?;
@@ -95,9 +115,7 @@ pub async fn serve(
             path: None,
             _lease: file,
         };
-        temporary_path
-            .persist_noclobber(&path)
-            .map_err(|error| error.error)?;
+        publish(temporary_path, &path)?;
         registration.path = Some(path);
         Ok(registration)
     })
@@ -105,14 +123,20 @@ pub async fn serve(
 
     let snapshot = Arc::new(snapshot);
     let mut connections = JoinSet::new();
-    loop {
-        while connections.try_join_next().is_some() {}
-        if connections.len() >= MAX_CONNECTIONS {
-            let _ = connections.join_next().await;
-        }
-        if let Some(stream) = listener.accept().await? {
-            connections.spawn(timeout(DEADLINE, respond(stream, snapshot.clone())));
-        }
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|&stop| stop) => Ok(()),
+        result = async {
+            loop {
+                while connections.try_join_next().is_some() {}
+                if connections.len() >= MAX_CONNECTIONS {
+                    let _ = connections.join_next().await;
+                }
+                if let Some(stream) = listener.accept().await? {
+                    connections.spawn(timeout(DEADLINE, respond(stream, snapshot.clone())));
+                }
+            }
+        } => result,
     }
 }
 

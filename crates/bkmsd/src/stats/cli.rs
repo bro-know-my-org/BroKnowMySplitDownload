@@ -319,9 +319,9 @@ async fn discover_all(root: &Path) -> Result<ipc::Discovery> {
         return Ok(ipc::Discovery::default());
     }
     let mut discovery = ipc::discover_with_diagnostics(&root).await;
-    discovery
-        .snapshots
-        .retain(|instance| instance.listen.is_some());
+    discovery.snapshots.retain(|instance| {
+        instance.listen.is_some() || instance.entry == super::model::Entry::Download
+    });
     discovery.snapshots.sort_by_key(|instance| instance.pid);
     Ok(discovery)
 }
@@ -356,11 +356,12 @@ pub async fn status(settings: Settings, json: bool) -> Result<()> {
         .map(ipc::DiscoveryIssue::label)
         .collect();
     let database = tokio::task::spawn_blocking(move || database_info(&root)).await?;
+    let online = live.iter().any(|instance| instance.listen.is_some());
     if json {
         return output_json(
             "status",
             json!({
-                "version": env!("CARGO_PKG_VERSION"), "online": !live.is_empty(),
+                "version": env!("CARGO_PKG_VERSION"), "online": online,
                 "instances": live, "database": database, "configured_mode": settings.mode, "ipc_warnings": warnings,
             "ipc_state": ipc_state(live.len(), warnings.len())
             }),

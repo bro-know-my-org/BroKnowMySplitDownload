@@ -1,6 +1,40 @@
 use super::*;
 
 #[tokio::test]
+async fn shutdown_waits_for_publication_then_removes_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let (stop, mut stopping) = watch::channel(false);
+    let (reached_publisher, publishing) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let mut service = tokio::spawn({
+        let root = root.path().to_path_buf();
+        async move {
+            serve_with_publisher(
+                &root,
+                &mut stopping,
+                || panic!("no client should request a snapshot"),
+                move |temporary, path| {
+                    reached_publisher.send(()).unwrap();
+                    wait.recv().unwrap();
+                    publish(temporary, path)
+                },
+            )
+            .await
+        }
+    });
+    timeout(DEADLINE, publishing).await.unwrap().unwrap();
+    stop.send(true).unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), &mut service)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    timeout(DEADLINE, service).await.unwrap().unwrap().unwrap();
+    assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
 async fn server_rejects_incompatible_and_oversized_requests() {
     let mut wrong_version = header(REQUEST, 0);
     wrong_version[4] += 1;
