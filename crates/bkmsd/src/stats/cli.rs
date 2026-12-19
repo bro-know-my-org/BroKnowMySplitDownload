@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Args)]
@@ -688,4 +688,145 @@ fn retention(settings: &Settings) -> Retention {
         error_days: settings.error_days,
         domain_days: settings.domain_days,
     }
+}
+
+pub async fn tui(
+    settings: Settings,
+    refresh_secs: Option<u64>,
+    ca_dir: Option<PathBuf>,
+) -> Result<()> {
+    use super::tui::{self, AccelerationView, Data, DomainView, Page};
+    let root = paths::root(&settings)?;
+    let retention = retention(&settings);
+    let mut service = Vec::new();
+    tui::run(
+        refresh_secs.unwrap_or(settings.sample_secs),
+        async |page, refresh_history| {
+            let (live, live_warning) = match discover_all(&root).await {
+                Ok(discovery) => (discovery.snapshots, !discovery.issues.is_empty()),
+                Err(_) => (Vec::new(), true),
+            };
+            if refresh_history && page != Page::Active {
+                let root = root.clone();
+                let mode = settings.mode;
+                let ca_dir = ca_dir.clone();
+                let sample = settings.sample_secs;
+                let flush = settings.flush_secs;
+                let historical = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let mut data = Data::default();
+                    let stored = reader(&root);
+                    let database = match &stored {
+                        Ok(Some(_)) => "ready",
+                        Ok(None) => "absent",
+                        Err(_) => "unavailable",
+                    };
+                    let mut details = vec![
+                        ("Version".into(), env!("CARGO_PKG_VERSION").into()),
+                        ("Configured statistics mode".into(), format!("{mode:?}")),
+                        (
+                            "Database".into(),
+                            format!("{} · {}", database, bytes(database_size(&root))),
+                        ),
+                        (
+                            "Statistics sampling".into(),
+                            format!("{sample}s · SQLite flush {flush}s"),
+                        ),
+                    ];
+                    if page == Page::Service {
+                        details.extend(super::doctor::ca_summary(ca_dir));
+                        return Ok((data, details));
+                    }
+                    let Some(store) = stored? else {
+                        return Ok((data, details));
+                    };
+                    let mut filter = Filter {
+                        limit: 300,
+                        retention,
+                        ..Default::default()
+                    };
+                    match page {
+                        Page::Overview => {
+                            data.today = store.totals(Period::Today.range(None, None)?)?;
+                            data.total = store.totals(Period::Total.range(None, None)?)?;
+                        }
+                        Page::History => data.history = store.history(&filter)?,
+                        Page::Errors => {
+                            filter.errors_only = true;
+                            data.errors = store.history(&filter)?;
+                        }
+                        Page::Domains => {
+                            filter.sort = Sort::Largest;
+                            data.domains = store
+                                .domains(&filter)?
+                                .into_iter()
+                                .map(|row| DomainView {
+                                    domain: row.domain,
+                                    download_bytes: row.totals.delivered_bytes,
+                                    upload_bytes: row.totals.upload_bytes,
+                                    requests: row.totals.requests,
+                                    downloads: row.totals.tasks,
+                                    accelerated_downloads: row.totals.accelerated_downloads,
+                                    retries: row.totals.retries,
+                                    rate_limits: row.totals.rate_limits,
+                                })
+                                .collect()
+                        }
+                        Page::Acceleration => {
+                            let metrics = store.totals(filter.range)?;
+                            let analysis = store.acceleration(&filter)?;
+                            let segmented = analysis.methods.get("segmented");
+                            data.acceleration = AccelerationView {
+                                segmented_bytes: metrics.segment_bytes,
+                                stream_bytes: metrics.stream_bytes,
+                                segmented_tasks: segmented.map_or(0, |data| data.tasks),
+                                completed_segmented_tasks: segmented
+                                    .and_then(|data| data.outcomes.get("completed"))
+                                    .copied()
+                                    .unwrap_or(0),
+                                probe_bytes: metrics.probe_bytes,
+                                retry_bytes: metrics.retry_bytes,
+                                discarded_segment_bytes: metrics.discarded_segment_bytes,
+                                peak_concurrency: analysis.peak_concurrency,
+                                reasons: analysis.reasons,
+                                estimate: analysis.estimate.map(|estimate| {
+                                    super::tui::AccelerationEstimate {
+                                        samples: estimate.samples,
+                                        baseline_bytes_per_sec: estimate.baseline_bytes_per_sec,
+                                        actual_bytes_per_sec: estimate.actual_bytes_per_sec,
+                                        speedup: estimate.speedup,
+                                        saved_seconds: estimate.saved_seconds,
+                                    }
+                                }),
+                            };
+                        }
+                        Page::Active | Page::Service => {}
+                    }
+                    Ok((data, details))
+                })
+                .await;
+                let mut data = match historical {
+                    Ok(Ok((data, details))) => {
+                        service = details;
+                        data
+                    }
+                    _ => Data {
+                        history_warning: true,
+                        ..Data::default()
+                    },
+                };
+                data.service.clone_from(&service);
+                data.live = live;
+                data.live_warning = live_warning;
+                Ok(data)
+            } else {
+                Ok(Data {
+                    live,
+                    live_warning,
+                    service: service.clone(),
+                    ..Data::default()
+                })
+            }
+        },
+    )
+    .await
 }

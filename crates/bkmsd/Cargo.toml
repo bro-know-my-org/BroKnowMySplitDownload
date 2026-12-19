@@ -28,9 +28,12 @@ rcgen = { version = "0.14", features = ["x509-parser"] }
 x509-parser = "0.18"
 rustls-native-certs = "0.8"
 pem = "4"
-time = "0.3"
+time = { version = "0.3", features = ["local-offset"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows", "event-stream"] }
+futures-util = { version = "0.3", default-features = false }
 fs4 = "1.1"
 
 [features]

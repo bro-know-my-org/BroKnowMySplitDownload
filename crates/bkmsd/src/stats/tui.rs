@@ -1,0 +1,396 @@
+use std::io::{self, IsTerminal, Stdout};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use bkmsd_core::DecisionReason;
+use crossterm::{
+    cursor::Show,
+    event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use futures_util::StreamExt;
+use ratatui::{Terminal, backend::CrosstermBackend};
+use tokio::time::{Instant, sleep_until};
+
+use super::model::{Metrics, Snapshot, TaskRecord};
+
+mod display;
+mod rows;
+mod view;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Page {
+    Overview,
+    Active,
+    History,
+    Domains,
+    Acceleration,
+    Errors,
+    Service,
+}
+
+impl Page {
+    const ALL: [Self; 7] = [
+        Self::Overview,
+        Self::Active,
+        Self::History,
+        Self::Domains,
+        Self::Acceleration,
+        Self::Errors,
+        Self::Service,
+    ];
+    const TITLES: [&str; 7] = [
+        "Overview",
+        "Active",
+        "History",
+        "Domains",
+        "Acceleration",
+        "Errors",
+        "Service",
+    ];
+}
+
+#[derive(Default)]
+pub struct Data {
+    pub live_warning: bool,
+    pub history_warning: bool,
+    pub live: Vec<Snapshot>,
+    pub today: Metrics,
+    pub total: Metrics,
+    pub history: Vec<TaskRecord>,
+    pub domains: Vec<DomainView>,
+    pub acceleration: AccelerationView,
+    pub errors: Vec<TaskRecord>,
+    pub service: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+pub struct DomainView {
+    pub domain: String,
+    pub download_bytes: u64,
+    pub upload_bytes: u64,
+    pub requests: u64,
+    pub downloads: u64,
+    pub accelerated_downloads: u64,
+    pub retries: u64,
+    pub rate_limits: u64,
+}
+
+#[derive(Default)]
+pub struct AccelerationView {
+    pub segmented_bytes: u64,
+    pub stream_bytes: u64,
+    pub segmented_tasks: u64,
+    pub completed_segmented_tasks: u64,
+    pub probe_bytes: u64,
+    pub retry_bytes: u64,
+    pub discarded_segment_bytes: u64,
+    pub peak_concurrency: Option<u64>,
+    pub reasons: Vec<(DecisionReason, u64)>,
+    pub estimate: Option<AccelerationEstimate>,
+}
+
+pub struct AccelerationEstimate {
+    pub samples: u64,
+    pub baseline_bytes_per_sec: u64,
+    pub actual_bytes_per_sec: u64,
+    pub speedup: f64,
+    pub saved_seconds: f64,
+}
+
+impl Data {
+    fn update(&mut self, data: Self, page: Page, history: bool) {
+        if !data.live_warning || !data.live.is_empty() {
+            self.live = data.live;
+        }
+        self.service = data.service;
+        if history && !data.history_warning {
+            match page {
+                Page::Overview => {
+                    self.today = data.today;
+                    self.total = data.total;
+                }
+                Page::History => self.history = data.history,
+                Page::Domains => self.domains = data.domains,
+                Page::Acceleration => self.acceleration = data.acceleration,
+                Page::Errors => self.errors = data.errors,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    tab: usize,
+    selected: usize,
+    sort: usize,
+    filter: usize,
+    query: String,
+    searching: bool,
+    paused: bool,
+    help: bool,
+    detail: Option<Vec<String>>,
+    detail_scroll: u16,
+    loaded: bool,
+    failed: bool,
+}
+
+#[derive(PartialEq)]
+enum Action {
+    None,
+    Refresh,
+    Navigate,
+    Quit,
+}
+
+impl State {
+    fn page(&self) -> Page {
+        Page::ALL[self.tab]
+    }
+
+    fn event(&mut self, event: Event, data: &Data) -> Action {
+        use KeyCode::*;
+        let Event::Key(key) = event else {
+            return Action::None;
+        };
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
+        if key.code == Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
+        if self.searching {
+            match key.code {
+                Esc => {
+                    self.query.clear();
+                    self.searching = false;
+                }
+                Enter => self.searching = false,
+                Backspace => {
+                    self.query.pop();
+                }
+                Char(c) if !c.is_control() && self.query.chars().count() < 256 => {
+                    self.query.push(c)
+                }
+                _ => {}
+            }
+            self.selected = 0;
+            return Action::None;
+        }
+        if key.code == Char('q') {
+            return Action::Quit;
+        }
+        if self.help || self.detail.is_some() {
+            match key.code {
+                Esc | Char('?') => {
+                    self.help = false;
+                    self.detail = None;
+                }
+                Down | Char('j') => self.detail_scroll = self.detail_scroll.saturating_add(1),
+                Up | Char('k') => self.detail_scroll = self.detail_scroll.saturating_sub(1),
+                PageDown => self.detail_scroll = self.detail_scroll.saturating_add(10),
+                PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
+                _ => {}
+            }
+            return Action::None;
+        }
+        let tab = match key.code {
+            Char(c @ '1'..='7') => c as usize - '1' as usize,
+            Tab | Right => (self.tab + 1) % Page::ALL.len(),
+            BackTab | Left => (self.tab + Page::ALL.len() - 1) % Page::ALL.len(),
+            _ => self.tab,
+        };
+        if tab != self.tab {
+            self.tab = tab;
+            self.selected = 0;
+            self.sort = 0;
+            self.filter = 0;
+            self.query.clear();
+            return Action::Navigate;
+        }
+        match key.code {
+            Char('?') | F(1) => {
+                self.help = true;
+                self.detail_scroll = 0;
+            }
+            Char('/') if self.page() != Page::Overview => {
+                self.searching = true;
+                self.query.clear();
+            }
+            Esc => {
+                self.query.clear();
+                self.selected = 0;
+            }
+            Char('s') => {
+                self.sort += 1;
+                self.selected = 0;
+            }
+            Char('f') => {
+                self.filter += 1;
+                self.selected = 0;
+            }
+            Char('p') | Char(' ') => {
+                self.paused = !self.paused;
+                if !self.paused {
+                    return Action::Refresh;
+                }
+            }
+            Char('r') => return Action::Refresh,
+            Down | Char('j') => self.selected = self.selected.saturating_add(1),
+            Up | Char('k') => self.selected = self.selected.saturating_sub(1),
+            PageDown => self.selected = self.selected.saturating_add(10),
+            PageUp => self.selected = self.selected.saturating_sub(10),
+            Home => self.selected = 0,
+            Enter => {
+                self.detail = rows::Rows::new(self, data)
+                    .items
+                    .get(self.selected)
+                    .map(rows::Item::detail);
+                self.detail_scroll = 0;
+            }
+            _ => {}
+        }
+        Action::None
+    }
+}
+
+struct RestoreTerminal;
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Every load supplies live snapshots and service status. When requested, it also
+/// supplies persisted totals and the requested page's historical data.
+pub async fn run(
+    refresh_secs: u64,
+    mut load: impl AsyncFnMut(Page, bool) -> Result<Data>,
+) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("bkmsd tui requires an interactive terminal");
+    }
+    enable_raw_mode()?;
+    let _restore = RestoreTerminal;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut events = EventStream::new();
+    let interrupt = shutdown();
+    tokio::pin!(interrupt);
+    let mut state = State::default();
+    let mut data = Data::default();
+    let mut force = true;
+    let mut tick = Instant::now();
+    let mut next_history = [tick; 7];
+    let mut history_failed = [false; 7];
+    let mut loaded = [false; 7];
+    let mut live_loaded = false;
+    let mut live_failed = false;
+    let refresh = Duration::from_secs(refresh_secs.max(1));
+    let color = std::env::var_os("NO_COLOR").is_none();
+
+    loop {
+        state.failed = live_failed || history_failed[state.tab];
+        state.loaded = if state.page() == Page::Active {
+            live_loaded
+        } else {
+            loaded[state.tab]
+        };
+        draw(&mut terminal, &mut state, &data, color)?;
+        if !force {
+            tokio::select! {
+                result = &mut interrupt => return Ok(result?),
+                event = events.next() => match action(event, &mut state, &data)? {
+                    Action::Quit => return Ok(()),
+                    Action::Refresh => { force = true; continue; }
+                    Action::Navigate => {
+                        if !state.paused { tick = Instant::now(); }
+                        continue;
+                    }
+                    Action::None => continue,
+                },
+                _ = sleep_until(tick), if !state.paused => {}
+            }
+        }
+        let page = state.page();
+        let page_index = state.tab;
+        let historical =
+            page != Page::Active && (force || Instant::now() >= next_history[page_index]);
+        force = false;
+        let request = load(page, historical);
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                result = &mut interrupt => return Ok(result?),
+                event = events.next() => {
+                    match action(event, &mut state, &data)? {
+                        Action::Quit => return Ok(()),
+                        Action::Refresh => force = true,
+                        Action::Navigate | Action::None => {}
+                    }
+                    draw(&mut terminal, &mut state, &data, color)?;
+                }
+                result = &mut request => {
+                    match result {
+                        Ok(fresh) => {
+                            live_failed = fresh.live_warning;
+                            live_loaded |= !live_failed || !fresh.live.is_empty();
+                            if historical {
+                                history_failed[page_index] = fresh.history_warning;
+                                loaded[page_index] |= !fresh.history_warning;
+                            }
+                            data.update(fresh, page, historical);
+                        }
+                        Err(_) => {
+                            live_failed = true;
+                            if historical { history_failed[page_index] = true; }
+                        }
+                    }
+                    if historical {
+                        next_history[page_index] = Instant::now() + Duration::from_secs(10);
+                    }
+                    tick = if !state.paused && state.tab != page_index {
+                        Instant::now()
+                    } else {
+                        Instant::now().checked_add(refresh).context("TUI refresh interval is too large")?
+                    };
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+fn action(event: Option<io::Result<Event>>, state: &mut State, data: &Data) -> Result<Action> {
+    Ok(match event.transpose()? {
+        Some(event) => state.event(event, data),
+        None => Action::Quit,
+    })
+}
+
+fn draw(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut State,
+    data: &Data,
+    color: bool,
+) -> Result<()> {
+    terminal.draw(|frame| view::render(frame, state, data, color))?;
+    Ok(())
+}

@@ -10,4 +10,5 @@ pub mod model;
 pub mod paths;
 pub mod runtime;
 pub mod store;
+pub mod tui;
 pub mod tunnel;

@@ -71,6 +71,13 @@ enum Command {
     },
     /// Diagnose the local proxy and optionally test a small upstream request.
     Doctor(stats::doctor::Options),
+    /// Open the terminal traffic dashboard.
+    Tui {
+        /// Refresh live data every N seconds.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+        refresh_secs: Option<u64>,
+    },
+
     /// Install or remove trust for the default local HTTPS proxy CA.
     Ca {
         #[arg(value_enum)]
@@ -320,6 +327,11 @@ async fn main() -> Result<()> {
             return stats::doctor::run(options, settings.stats, forward.listen, forward.ca_dir)
                 .await;
         }
+        Command::Tui { refresh_secs } => {
+            let mut forward = forward::Options::default();
+            forward.merge(settings.forward, cli.config.as_deref());
+            return stats::cli::tui(settings.stats, refresh_secs, forward.ca_dir).await;
+        }
         _ => {}
     }
     #[cfg(unix)]
@@ -429,7 +441,7 @@ async fn execute(
     reporter: &telemetry::Reporter,
 ) -> Result<()> {
     match command {
-        Command::Stats(_) | Command::Status { .. } | Command::Doctor(_) => {
+        Command::Stats(_) | Command::Status { .. } | Command::Tui { .. } | Command::Doctor(_) => {
             unreachable!()
         }
         Command::Ca { action } => forward::trust::manage(action).await,
