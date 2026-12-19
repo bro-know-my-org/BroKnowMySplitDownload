@@ -2,6 +2,7 @@ pub mod collector;
 pub mod config;
 pub mod counters;
 pub mod delivery;
+pub mod ipc;
 pub mod model;
 pub mod paths;
 pub mod runtime;

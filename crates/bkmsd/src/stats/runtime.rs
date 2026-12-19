@@ -2,7 +2,7 @@
 use super::{
     collector::Collector,
     model::TaskRecord,
-    model::{Metrics, Mode, StorageState, now_millis},
+    model::{Entry, Metrics, Mode, StorageState, now_millis},
     paths,
     store::{MetricSample, Retention, Store, WriteOutcome},
 };
@@ -26,6 +26,7 @@ const UNINITIALIZED: i64 = -1;
 pub struct Runtime {
     stop: Option<oneshot::Sender<()>>,
     sampling: Option<JoinHandle<bool>>,
+    ipc: Option<JoinHandle<()>>,
 }
 
 impl Runtime {
@@ -33,6 +34,7 @@ impl Runtime {
         let mut runtime = Self {
             stop: None,
             sampling: None,
+            ipc: None,
         };
         let Some(collector) = collector else {
             return runtime;
@@ -41,6 +43,24 @@ impl Runtime {
             collector.set_storage(StorageState::Unavailable);
             return runtime;
         };
+        if collector.entry() != Entry::Download {
+            let root = root.clone();
+            let stats = collector.clone();
+            runtime.ipc = Some(tokio::spawn(async move {
+                loop {
+                    let prepared = tokio::task::spawn_blocking({
+                        let root = root.clone();
+                        move || paths::prepare_dir(&root, true)
+                    })
+                    .await;
+                    if matches!(prepared, Ok(Ok(true))) {
+                        let stats = stats.clone();
+                        let _ = super::ipc::serve(&root, move || stats.snapshot()).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }));
+        }
         if collector.settings.mode == Mode::Off {
             collector.set_storage(StorageState::Disabled);
             return runtime;
@@ -94,6 +114,9 @@ async fn report(message: &'static str) {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        if let Some(ipc) = self.ipc.take() {
+            ipc.abort();
+        }
         if let Some(sampling) = self.sampling.take() {
             sampling.abort();
         }
