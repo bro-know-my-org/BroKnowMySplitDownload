@@ -4,6 +4,7 @@ pub mod config;
 pub mod counters;
 pub mod dates;
 pub mod delivery;
+pub mod doctor;
 pub mod ipc;
 pub mod model;
 pub mod paths;

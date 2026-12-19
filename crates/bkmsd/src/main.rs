@@ -69,6 +69,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Diagnose the local proxy and optionally test a small upstream request.
+    Doctor(stats::doctor::Options),
     /// Install or remove trust for the default local HTTPS proxy CA.
     Ca {
         #[arg(value_enum)]
@@ -257,12 +259,23 @@ impl Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut cli = Cli::parse();
+    let diagnostic = matches!(cli.command, Command::Doctor(_));
     let mut settings: Settings = match &cli.config {
         Some(path) => {
-            let input = std::fs::read_to_string(path)
-                .with_context(|| format!("cannot read {}", path.display()))?;
-            let mut settings: Settings = toml::from_str(&input)
-                .with_context(|| format!("invalid config {}", path.display()))?;
+            let input = std::fs::read_to_string(path).map_err(|error| {
+                if diagnostic {
+                    anyhow::anyhow!("configuration cannot be read ({})", error.kind())
+                } else {
+                    anyhow::Error::new(error).context(format!("cannot read {}", path.display()))
+                }
+            })?;
+            let mut settings: Settings = toml::from_str(&input).map_err(|error| {
+                if diagnostic {
+                    anyhow::anyhow!("invalid configuration")
+                } else {
+                    anyhow::Error::new(error).context(format!("invalid config {}", path.display()))
+                }
+            })?;
             if matches!(cli.command, Command::Serve { .. }) {
                 let base = path.parent().context("invalid config path")?;
                 for dir in [
@@ -301,6 +314,12 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Stats(options) => return stats::cli::run(options, settings.stats).await,
         Command::Status { json } => return stats::cli::status(settings.stats, json).await,
+        Command::Doctor(options) => {
+            let mut forward = forward::Options::default();
+            forward.merge(settings.forward, cli.config.as_deref());
+            return stats::doctor::run(options, settings.stats, forward.listen, forward.ca_dir)
+                .await;
+        }
         _ => {}
     }
     #[cfg(unix)]
@@ -410,7 +429,7 @@ async fn execute(
     reporter: &telemetry::Reporter,
 ) -> Result<()> {
     match command {
-        Command::Stats(_) | Command::Status { .. } => {
+        Command::Stats(_) | Command::Status { .. } | Command::Doctor(_) => {
             unreachable!()
         }
         Command::Ca { action } => forward::trust::manage(action).await,

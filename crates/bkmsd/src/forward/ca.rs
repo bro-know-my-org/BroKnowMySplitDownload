@@ -67,7 +67,7 @@ pub(super) fn entry_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn private(path: &Path, directory: bool) -> Result<()> {
+pub(crate) fn private(path: &Path, directory: bool) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
         if directory {
@@ -94,7 +94,7 @@ fn private(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn can_create(dir: &Path, _subdirectory: bool) -> Result<()> {
+pub(crate) fn can_create(dir: &Path, _subdirectory: bool) -> Result<()> {
     ensure!(dir.is_dir(), "CA parent must be a directory");
     #[cfg(unix)]
     {

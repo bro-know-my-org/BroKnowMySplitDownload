@@ -14,7 +14,7 @@ pub enum Action {
     Remove,
 }
 
-fn directory() -> Result<PathBuf> {
+pub(crate) fn directory() -> Result<PathBuf> {
     let base = match env::consts::OS {
         "windows" => env::var_os("LOCALAPPDATA").map(PathBuf::from),
         "macos" => env::home_dir().map(|p| p.join("Library/Application Support")),
@@ -74,7 +74,7 @@ fn read_cert(path: &Path) -> Result<CertificateDer<'static>> {
     Ok(CertificateDer::from_pem_file(path)?)
 }
 
-fn trusted(cert: &CertificateDer<'_>) -> Result<bool> {
+pub(crate) fn trusted(cert: &CertificateDer<'_>) -> Result<bool> {
     let roots = rustls_native_certs::load_native_certs();
     let found = roots.certs.contains(cert);
     ensure!(
