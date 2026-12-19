@@ -29,9 +29,13 @@ x509-parser = "0.18"
 rustls-native-certs = "0.8"
 pem = "4"
 time = "0.3"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 
 [features]
 heap-profile = ["dep:stats_alloc"]
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "termios", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
