@@ -10,6 +10,7 @@ mod resume;
 mod service;
 mod share;
 mod share_policy;
+pub mod stats;
 mod telemetry;
 mod tls;
 
