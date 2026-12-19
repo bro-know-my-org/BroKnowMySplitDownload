@@ -12,14 +12,14 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LocalFree},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
-        Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+        Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW},
         CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
         GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl,
         InitializeSecurityDescriptor, IsWellKnownSid, OBJECT_INHERIT_ACE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT},
     System::Threading::{GetCurrentProcess, OpenProcessToken},
@@ -105,7 +105,27 @@ pub fn create(path: &Path) -> Result<()> {
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
-        check_success(CreateDirectoryW(path.as_ptr(), &attrs))
+        create_protected(&path, &attrs, acl)
+    }
+}
+
+fn create_protected(path: &[u16], attrs: &SECURITY_ATTRIBUTES, acl: *mut ACL) -> Result<()> {
+    // SAFETY: callers keep the null-terminated path and descriptor with its ACL alive.
+    unsafe {
+        check_success(CreateDirectoryW(path.as_ptr(), attrs))?;
+        let result = SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            acl,
+            null_mut(),
+        );
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32).into());
+        }
+        Ok(())
     }
 }
 
@@ -176,17 +196,104 @@ pub fn check(path: &Path, directory: bool) -> Result<()> {
                 "unexpected ACE in statistics DACL"
             );
             let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+            let sid = (&raw const ace.SidStart).cast_mut().cast();
+            let current = EqualSid(sid, user.sid()) != 0;
             ensure!(
-                EqualSid((&raw const ace.SidStart).cast_mut().cast(), user.sid()) != 0,
+                current
+                    || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(sid, WinLocalSystemSid) != 0,
                 "statistics DACL grants access outside the current user"
             );
-            file_inherit |= u32::from(header.AceFlags) & OBJECT_INHERIT_ACE != 0
+            file_inherit |= current
+                && u32::from(header.AceFlags) & OBJECT_INHERIT_ACE != 0
                 && ace.Mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS;
         }
         ensure!(
-            !directory || control & SE_DACL_PROTECTED != 0 && file_inherit,
-            "statistics directory requires a protected DACL with current-user file inheritance"
+            !directory || control & SE_DACL_PROTECTED != 0,
+            "statistics directory requires a protected DACL"
+        );
+        ensure!(
+            !directory || file_inherit,
+            "statistics directory requires current-user file inheritance"
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::GetSecurityDescriptorDacl;
+
+    fn fixture(path: &Path, file_inherit: bool) -> Result<()> {
+        let user = User::current()?;
+        let path = wide(path)?;
+        // SAFETY: Both conversion APIs allocate their outputs. The descriptor
+        // lives until directory creation completes and owns all ACL storage.
+        unsafe {
+            let mut sid = null_mut();
+            check_success(ConvertSidToStringSidW(user.sid(), &mut sid))?;
+            let len = (0..).find(|&i| *sid.add(i) == 0).unwrap();
+            let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
+            LocalFree(sid.cast());
+            let user_flags = if file_inherit { "OICI" } else { "" };
+            let sddl = format!(
+                "O:{sid_text}D:P(A;{user_flags};FA;;;{sid_text})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            );
+            let sddl = sddl.encode_utf16().chain([0]).collect::<Vec<_>>();
+            let mut descriptor = Descriptor(null_mut());
+            check_success(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor.0,
+                null_mut(),
+            ))?;
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: 0,
+            };
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut acl = null_mut();
+            check_success(GetSecurityDescriptorDacl(
+                descriptor.0,
+                &mut present,
+                &mut acl,
+                &mut defaulted,
+            ))?;
+            ensure!(
+                present != 0 && !acl.is_null(),
+                "fixture requires an explicit DACL"
+            );
+            create_protected(&path, &attrs, acl)
+        }
+    }
+
+    #[test]
+    fn accepts_system_principals_but_requires_protection_and_user_inheritance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let protected = root.path().join("private");
+        fixture(&protected, true)?;
+        check(&protected, true)?;
+        create_database_file(&protected)?;
+        assert!(prepare(&protected, false)?);
+
+        let inherited = protected.join("inherited");
+        fs::create_dir(&inherited)?;
+        assert!(check(&inherited, true).is_err());
+
+        let no_file_grant = root.path().join("directory-grant-only");
+        fixture(&no_file_grant, false)?;
+        let error = check(&no_file_grant, true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "statistics directory requires current-user file inheritance"
+        );
+        Ok(())
+    }
 }
