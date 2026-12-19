@@ -104,7 +104,6 @@ impl Data {
         if !data.live_warning || !data.live.is_empty() {
             self.live = data.live;
         }
-        self.service = data.service;
         if history && !data.history_warning {
             match page {
                 Page::Overview => {
@@ -115,7 +114,8 @@ impl Data {
                 Page::Domains => self.domains = data.domains,
                 Page::Acceleration => self.acceleration = data.acceleration,
                 Page::Errors => self.errors = data.errors,
-                _ => {}
+                Page::Service => self.service = data.service,
+                Page::Active => {}
             }
         }
     }
@@ -133,8 +133,24 @@ struct State {
     help: bool,
     detail: Option<Vec<String>>,
     detail_scroll: u16,
+    pages: [Availability; 7],
+    live_status: LiveStatus,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Availability {
     loaded: bool,
     failed: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum LiveStatus {
+    #[default]
+    Pending,
+    Ready,
+    Partial,
+    Cached,
+    Unavailable,
 }
 
 #[derive(PartialEq)]
@@ -148,6 +164,29 @@ enum Action {
 impl State {
     fn page(&self) -> Page {
         Page::ALL[self.tab]
+    }
+
+    fn availability(&self) -> Availability {
+        if self.page() == Page::Active {
+            Availability {
+                loaded: matches!(
+                    self.live_status,
+                    LiveStatus::Ready | LiveStatus::Partial | LiveStatus::Cached
+                ),
+                failed: self.live_status == LiveStatus::Unavailable,
+            }
+        } else {
+            self.pages[self.tab]
+        }
+    }
+
+    fn live_updated(&mut self, warning: bool, fresh: &[Snapshot], cached: &[Snapshot]) {
+        self.live_status = match (warning, fresh.is_empty(), cached.is_empty()) {
+            (false, _, _) => LiveStatus::Ready,
+            (true, false, _) => LiveStatus::Partial,
+            (true, true, false) => LiveStatus::Cached,
+            (true, true, true) => LiveStatus::Unavailable,
+        };
     }
 
     fn event(&mut self, event: Event, data: &Data) -> Action {
@@ -243,7 +282,7 @@ impl State {
             PageDown => self.selected = self.selected.saturating_add(10),
             PageUp => self.selected = self.selected.saturating_sub(10),
             Home => self.selected = 0,
-            Enter => {
+            Enter if self.availability().loaded => {
                 self.detail = rows::Rows::new(self, data)
                     .items
                     .get(self.selected)
@@ -264,8 +303,8 @@ impl Drop for RestoreTerminal {
     }
 }
 
-/// Every load supplies live snapshots and service status. When requested, it also
-/// supplies persisted totals and the requested page's historical data.
+/// Every load supplies live snapshots. Historical refreshes also supply data
+/// for the selected page, including the service and CA summary.
 pub async fn run(
     refresh_secs: u64,
     mut load: impl AsyncFnMut(Page, bool) -> Result<Data>,
@@ -285,20 +324,10 @@ pub async fn run(
     let mut force = true;
     let mut tick = Instant::now();
     let mut next_history = [tick; 7];
-    let mut history_failed = [false; 7];
-    let mut loaded = [false; 7];
-    let mut live_loaded = false;
-    let mut live_failed = false;
     let refresh = Duration::from_secs(refresh_secs.max(1));
     let color = std::env::var_os("NO_COLOR").is_none();
 
     loop {
-        state.failed = live_failed || history_failed[state.tab];
-        state.loaded = if state.page() == Page::Active {
-            live_loaded
-        } else {
-            loaded[state.tab]
-        };
         draw(&mut terminal, &mut state, &data, color)?;
         if !force {
             tokio::select! {
@@ -336,17 +365,16 @@ pub async fn run(
                 result = &mut request => {
                     match result {
                         Ok(fresh) => {
-                            live_failed = fresh.live_warning;
-                            live_loaded |= !live_failed || !fresh.live.is_empty();
+                            state.live_updated(fresh.live_warning, &fresh.live, &data.live);
                             if historical {
-                                history_failed[page_index] = fresh.history_warning;
-                                loaded[page_index] |= !fresh.history_warning;
+                                state.pages[page_index].failed = fresh.history_warning;
+                                state.pages[page_index].loaded |= !fresh.history_warning;
                             }
                             data.update(fresh, page, historical);
                         }
                         Err(_) => {
-                            live_failed = true;
-                            if historical { history_failed[page_index] = true; }
+                            state.live_updated(true, &[], &data.live);
+                            if historical { state.pages[page_index].failed = true; }
                         }
                     }
                     if historical {

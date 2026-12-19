@@ -699,7 +699,6 @@ pub async fn tui(
     use super::tui::{self, AccelerationView, Data, DomainView, Page};
     let root = paths::root(&settings)?;
     let retention = retention(&settings);
-    let mut service = Vec::new();
     tui::run(
         refresh_secs.unwrap_or(settings.sample_secs),
         async |page, refresh_history| {
@@ -716,29 +715,29 @@ pub async fn tui(
                 let historical = tokio::task::spawn_blocking(move || -> Result<_> {
                     let mut data = Data::default();
                     let stored = reader(&root);
-                    let database = match &stored {
-                        Ok(Some(_)) => "ready",
-                        Ok(None) => "absent",
-                        Err(_) => "unavailable",
-                    };
-                    let mut details = vec![
-                        ("Version".into(), env!("CARGO_PKG_VERSION").into()),
-                        ("Configured statistics mode".into(), format!("{mode:?}")),
-                        (
-                            "Database".into(),
-                            format!("{} · {}", database, bytes(database_size(&root))),
-                        ),
-                        (
-                            "Statistics sampling".into(),
-                            format!("{sample}s · SQLite flush {flush}s"),
-                        ),
-                    ];
                     if page == Page::Service {
-                        details.extend(super::doctor::ca_summary(ca_dir));
-                        return Ok((data, details));
+                        let database = match &stored {
+                            Ok(Some(_)) => "ready",
+                            Ok(None) => "absent",
+                            Err(_) => "unavailable",
+                        };
+                        data.service = vec![
+                            ("Version".into(), env!("CARGO_PKG_VERSION").into()),
+                            ("Configured statistics mode".into(), format!("{mode:?}")),
+                            (
+                                "Database".into(),
+                                format!("{} · {}", database, bytes(database_size(&root))),
+                            ),
+                            (
+                                "Statistics sampling".into(),
+                                format!("{sample}s · SQLite flush {flush}s"),
+                            ),
+                        ];
+                        data.service.extend(super::doctor::ca_summary(ca_dir));
+                        return Ok(data);
                     }
                     let Some(store) = stored? else {
-                        return Ok((data, details));
+                        return Ok(data);
                     };
                     let mut filter = Filter {
                         limit: 300,
@@ -802,20 +801,16 @@ pub async fn tui(
                         }
                         Page::Active | Page::Service => {}
                     }
-                    Ok((data, details))
+                    Ok(data)
                 })
                 .await;
                 let mut data = match historical {
-                    Ok(Ok((data, details))) => {
-                        service = details;
-                        data
-                    }
+                    Ok(Ok(data)) => data,
                     _ => Data {
                         history_warning: true,
                         ..Data::default()
                     },
                 };
-                data.service.clone_from(&service);
                 data.live = live;
                 data.live_warning = live_warning;
                 Ok(data)
@@ -823,7 +818,6 @@ pub async fn tui(
                 Ok(Data {
                     live,
                     live_warning,
-                    service: service.clone(),
                     ..Data::default()
                 })
             }

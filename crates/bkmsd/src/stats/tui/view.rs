@@ -10,12 +10,23 @@ use ratatui::{
 };
 
 use super::{
-    Data, Page, State,
+    Data, LiveStatus, Page, State,
     display::{bytes, clean, percent, speed, uptime},
     rows::Rows,
 };
 
 const HELP: &str = "1–7 / Tab / Shift+Tab    Switch pages\n↑ ↓ / j k / PgUp PgDn   Move or scroll\nEnter / Esc             Details / back\n/                       Search rows\ns / f                   Cycle sort / filter\np / Space               Pause or resume polling\nr                       Refresh live and history\n? / F1                  Help\nq / Ctrl+C              Quit";
+
+fn live_label(status: &LiveStatus, count: usize) -> String {
+    match status {
+        LiveStatus::Pending => "Reading live data…".into(),
+        LiveStatus::Ready if count == 0 => "No live instances · history mode".into(),
+        LiveStatus::Ready => format!("Live · {count}"),
+        LiveStatus::Partial => format!("IPC partial · {count} responding"),
+        LiveStatus::Cached => format!("IPC unavailable · {count} cached"),
+        LiveStatus::Unavailable => "IPC unavailable".into(),
+    }
+}
 
 pub(super) fn render(frame: &mut Frame, state: &mut State, data: &Data, color: bool) {
     let area = frame.area();
@@ -25,20 +36,19 @@ pub(super) fn render(frame: &mut Frame, state: &mut State, data: &Data, color: b
         Style::default()
     };
     let heading = accent.add_modifier(Modifier::BOLD);
-    let status = if state.failed {
-        "Refresh failed · last data shown".into()
-    } else if state.paused {
-        "Paused".into()
-    } else if !state.loaded {
-        "Reading statistics…".into()
-    } else if data.live.is_empty() {
-        "No live instances · history mode".into()
+    let page = state.availability();
+    let live_status = live_label(&state.live_status, data.live.len());
+    let status = if state.paused {
+        format!("Paused · {live_status}")
     } else {
-        let count = data.live.len();
-        format!(
-            "Live · {count} instance{}",
-            if count == 1 { "" } else { "s" }
-        )
+        live_status
+    };
+    let history_warning = if !page.failed || state.page() == Page::Active {
+        None
+    } else if page.loaded {
+        Some("History refresh failed · cached data")
+    } else {
+        Some("Historical data unavailable")
     };
     let tabs = if area.width >= 89 {
         Line::from(
@@ -67,6 +77,11 @@ pub(super) fn render(frame: &mut Frame, state: &mut State, data: &Data, color: b
     };
     frame.render_widget(tabs, row(area, 0));
     if area.height < 3 {
+        let status = if history_warning.is_some() {
+            format!("History failed · {status}")
+        } else {
+            status
+        };
         frame.render_widget(Paragraph::new(status), row(area, 1));
         return;
     }
@@ -83,9 +98,26 @@ pub(super) fn render(frame: &mut Frame, state: &mut State, data: &Data, color: b
         Paragraph::new(footer).style(accent),
         row(area, area.height - 1),
     );
-    let body = slice(area, 1, area.height - 2);
+    let mut body = slice(area, 1, area.height - 2);
+    if let Some(warning) = history_warning
+        && (page.loaded || state.page() == Page::Overview)
+    {
+        frame.render_widget(Paragraph::new(warning).style(heading), row(body, 0));
+        body = slice(body, 1, body.height - 1);
+    }
     if state.page() == Page::Overview {
         overview(frame, body, state, data, heading);
+    } else if !page.loaded {
+        let message = if let Some(warning) = history_warning {
+            warning
+        } else if page.failed {
+            "Live data unavailable"
+        } else if state.paused {
+            "Refresh or resume to load this page"
+        } else {
+            "Waiting for page data…"
+        };
+        frame.render_widget(Paragraph::new(message), body);
     } else {
         table(frame, body, state, data, heading);
     }
@@ -121,23 +153,27 @@ fn overview(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, headi
             .saturating_add(m.tunnel_upload_bytes);
         format!("↓ {}  ↑ {}", bytes(down), bytes(up))
     };
-    let mut lines = vec![
-        Line::styled("Traffic · payload and tunnel bytes", heading),
-        Line::raw(format!("Today      {}", traffic(data.today))),
-        Line::raw(format!("All time   {}", traffic(data.total))),
-        Line::raw(format!(
-            "Today segmented share  {}",
-            share(data.today.segment_bytes, data.today.stream_bytes)
-        )),
-        Line::raw(format!(
-            "Today  {} retries · {} limits · {} errors",
-            data.today.retry_requests, data.today.rate_limits, data.today.errors
-        )),
-        Line::raw(format!(
-            "Dropped statistics records  {}",
-            data.total.dropped_records
-        )),
-    ];
+    let mut lines = vec![Line::styled("Traffic · payload and tunnel bytes", heading)];
+    if state.availability().loaded {
+        lines.extend([
+            Line::raw(format!("Today      {}", traffic(data.today))),
+            Line::raw(format!("All time   {}", traffic(data.total))),
+            Line::raw(format!(
+                "Today segmented share  {}",
+                share(data.today.segment_bytes, data.today.stream_bytes)
+            )),
+            Line::raw(format!(
+                "Today  {} retries · {} limits · {} errors",
+                data.today.retry_requests, data.today.rate_limits, data.today.errors
+            )),
+            Line::raw(format!(
+                "Dropped statistics records  {}",
+                data.total.dropped_records
+            )),
+        ]);
+    } else {
+        lines.push(Line::raw("Today and all time   N/A"));
+    }
     if !data.live.is_empty() {
         let shortest = data
             .live
@@ -159,7 +195,14 @@ fn overview(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, headi
         lines.splice(
             0..0,
             [
-                Line::styled(format!("Running · uptime {elapsed}"), heading),
+                Line::styled(
+                    if state.live_status == LiveStatus::Cached {
+                        format!("Cached uptime {elapsed}")
+                    } else {
+                        format!("Running · uptime {elapsed}")
+                    },
+                    heading,
+                ),
                 Line::raw(format!(
                     "↓ {}  ↑ {}",
                     speed(sum(|item| item.speed.download_bytes_per_sec)),
@@ -221,30 +264,43 @@ fn trend(frame: &mut Frame, area: Rect, data: &Data, style: Style) {
             }
         }
     }
-    let down: Vec<_> = samples
-        .iter()
-        .map(|(&at, &(value, _))| ((at - first) as f64, value as f64))
-        .collect();
-    let up: Vec<_> = samples
-        .iter()
-        .map(|(&at, &(_, value))| ((at - first) as f64, value as f64))
-        .collect();
     let max = samples
         .values()
         .map(|&(a, b)| a.max(b))
         .max()
         .unwrap_or(0)
         .max(1);
-    let down_line = Dataset::default()
-        .marker(Marker::Braille)
-        .graph_type(GraphType::Line)
-        .style(style)
-        .data(&down);
-    let up_line = Dataset::default()
-        .marker(Marker::Dot)
-        .graph_type(GraphType::Line)
-        .data(&up);
-    let chart = Chart::new(vec![down_line, up_line])
+    type Points = Vec<(f64, f64)>;
+    let mut runs = Vec::<(Points, Points)>::new();
+    let mut previous = None;
+    for (at, (down, up)) in samples {
+        if previous.is_none_or(|last| at > last + 1) {
+            runs.push((Vec::new(), Vec::new()));
+        }
+        if let Some((down_run, up_run)) = runs.last_mut() {
+            let x = (at - first) as f64;
+            down_run.push((x, down as f64));
+            up_run.push((x, up as f64));
+        }
+        previous = Some(at);
+    }
+    let datasets = runs
+        .iter()
+        .flat_map(|(down, up)| {
+            [
+                Dataset::default()
+                    .marker(Marker::Braille)
+                    .graph_type(GraphType::Line)
+                    .style(style)
+                    .data(down),
+                Dataset::default()
+                    .marker(Marker::Dot)
+                    .graph_type(GraphType::Line)
+                    .data(up),
+            ]
+        })
+        .collect();
+    let chart = Chart::new(datasets)
         .block(Block::bordered().title(" Speed · last 60s   ⠉ Down  • Up "))
         .legend_position(None)
         .x_axis(Axis::default().bounds([0., 59.]).labels(["−59s", "now"]))
@@ -276,9 +332,9 @@ fn table(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, style: S
             vec!["No recorded reasons for bypass or fallback".into()]
         }
         Page::Service => vec![format!(
-            "BKMSD {} · {} live instances",
+            "BKMSD {} · {}",
             env!("CARGO_PKG_VERSION"),
-            data.live.len()
+            live_label(&state.live_status, data.live.len())
         )],
         _ => Vec::new(),
     };

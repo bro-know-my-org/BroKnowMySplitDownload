@@ -292,7 +292,7 @@ impl Item<'_> {
                 lines.insert(
                     1,
                     format!(
-                        "Running · PID {pid} · task {} · {}",
+                        "PID {pid} · task {} · {}",
                         active.id,
                         speed(active.bytes_per_sec)
                     ),
@@ -300,6 +300,16 @@ impl Item<'_> {
                 lines.insert(2, progress(&active.task));
                 lines
             }
+            Self::Task(task) if !task.detailed => vec![
+                format!("{:?} · {:?} · {:?}", task.entry, task.method, task.outcome),
+                format!(
+                    "Started {} · ended {}",
+                    timestamp(task.started_at, false),
+                    timestamp(task.ended_at, false)
+                ),
+                format!("Error {:?}", task.error),
+                "Detailed transfer measurements N/A".into(),
+            ],
             Self::Task(task) => {
                 let mut lines = task_detail(task);
                 lines.insert(
