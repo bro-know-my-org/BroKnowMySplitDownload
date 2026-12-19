@@ -35,3 +35,16 @@ stats_secs = 0
 # Trust only ca.pem in authorized clients. Never share ca.key.
 # ca_dir = "private-ca"
 # ca_port = 443
+
+[stats]
+mode = "basic"
+flush_secs = 5
+sample_secs = 1
+history_days = 30
+error_days = 7
+domain_days = 90
+max_db_mib = 256
+record_filenames = false
+exclude_domains = []
+# Optional private directory, relative to this config file.
+# directory = "monitoring"

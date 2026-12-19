@@ -49,3 +49,27 @@ Linux 上可用 `bash tests/systemd_manager.sh` 模拟管理命令。运行 `bas
 [CI 工作流](../.github/workflows/ci.yml)读取[目标清单](../packaging/targets.json)，分别在 Linux、macOS 和 Windows 上构建与测试。Linux 为每种 CPU 分别构建 GNU 和 musl 版本。需要指定目标时，给构建和打包命令传入相同的 `--target`，并在对应平台验证压缩包。
 
 手动运行工作流或推送符合版本要求的标签时，八个目标通过后会汇总压缩包、逐包摘要和 `SHA256SUMS`。标签必须与工作区版本一致，例如版本 `0.1.0` 对应 `v0.1.0`。下载 `bkmsd-all-targets` 工件后再决定是否签名和公开发布。
+
+## 统计、诊断和 TUI
+
+```sh
+BKMSD_STATS_DIR="$(mktemp -d)/stats" cargo test --workspace --locked
+cargo test --locked -p bkmsd --test statistics
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+统计测试在独立目录中验证双向 HTTP、CONNECT、并行持久化、范围清理、隐私和数据库故障。打包冒烟测试使用提取出的程序验证历史查询和离线状态。已有回环测试覆盖分片成功、弱网络、缓存、共享和续传。
+
+终端验收可在代理启动前、运行中、停止后和重新启动后分别打开 `bkmsd tui`。在七页切换并确认历史、趋势、当前任务和服务状态，验证宽字符、缩窗、暂停、搜索、详情、`NO_COLOR`、q 和 Ctrl+C。Windows 的原生终端和 macOS 应由对应发布目标验证。
+
+Linux 回环性能基准使用固定负载、固定并发和独立统计目录。统计功能本身仅使用 Rust 可执行文件。Python 用于运行测试负载。
+
+```sh
+python3 tests/stats_benchmark.py --baseline /path/to/0.2.1/bkmsd \
+  --candidate target/release/bkmsd --repeats 3 --requests 720 \
+  --warmup-requests 16 --concurrency 8 --payload-bytes 4194304
+```
+
+性能验收目标为回环传输吞吐下降不超过 10%，每种模式空闲 CPU 低于单核 1%，basic 空闲 RSS 较基线增量低于 12 MiB。报告时同时记录重复次数、请求体积及二进制大小。短测试不用于推断全天数据库增长，RSS 仅代表试验机器上的进程。
+
+可加 `--accelerated` 使用支持强 ETag 的本机 Range 夹具，验证并测量分片数据路径。该模式在各组核对源站探测次数和分片字节。开启统计的测量会先等待存储就绪，并在进程退出后核对持久化请求数。详细模式还核对实际历史中的结果与交付字节。

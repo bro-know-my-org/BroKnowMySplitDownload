@@ -115,6 +115,37 @@ bkmsd --config bkmsd.example.toml forward --check
 
 更多实现细节和验证方法见[架构与边界](docs/architecture.md)及[测试指南](docs/testing.md)。
 
+## 流量统计与终端监控
+
+新启动的 `forward`、`serve` 和 `download` 默认在本机保存匿名聚合统计。正在运行的新版代理可通过本地 IPC 提供实时数据。旧版本需升级并重启代理后才会出现在监控中。历史查询可在代理关闭时使用。
+
+```sh
+bkmsd status
+bkmsd stats today
+bkmsd stats --from 2026-12-01 --to 2026-12-18 --json
+bkmsd stats live --watch
+bkmsd stats domains --top 20
+bkmsd stats history --domain npmjs.org --limit 50 --accelerated
+bkmsd stats errors
+bkmsd stats acceleration
+bkmsd tui
+bkmsd doctor
+```
+
+TUI 每秒刷新一次，使用数字键或 Tab 切页，方向键或 j/k 移动，Enter 看详情，Esc 返回。用 / 搜索，s 排序，f 筛选，p 暂停，? 查看帮助，q 退出。可用 `--refresh-secs` 调节刷新周期。退出 TUI 后代理继续运行。
+
+- `stats session` 查看在线进程自启动以来的计数。`today`、`yesterday`、`week`、`month`、`year`、`total` 查询已刷新到磁盘的历史。区间日期按本地时区，`--from` 和 `--to` 包含指定日期。
+- `stats export --format csv` 和 `stats export --format json` 将结果写到标准输出，可用 `--dataset history`、`domains`、`errors` 或 `acceleration` 选择数据集。
+- `stats clear` 需要输入 `yes`，脚本可用 `--yes`。可加 `--from` 和 `--to` 指定清理日期。正在运行的服务可能继续生成新的统计。
+- `doctor` 默认进行本地只读检查。`doctor --online` 通过本机正向代理执行有时限的小请求，可用 `--http-url` 和 `--https-url` 选择源站。
+- 查询的 `--json` 输出带 `schema_version`。查询成功（包括空数据）返回 0，运行或诊断失败返回 1，Clap 参数错误返回 2。`stats live --watch --json` 每行输出一个 JSON 文档。现有 `--stats-secs` 仍向标准错误输出 `proxy_stats`。
+
+在配置文件的 `[stats]` 中选择 `off`、`basic` 或 `detailed`。默认 `basic` 保存匿名聚合与分类错误。`detailed` 增加域名和任务历史，文件名须单独启用 `record_filenames`。`exclude_domains` 匹配大小写无关的主机名及其子域，匹配后域名与文件名均省略，计数仍纳入全局。模式只影响新采集数据，清理时请使用 `stats clear`。`off` 保留服务发现并关闭统计，与非零 `--stats-secs` 互斥。
+
+默认统计目录位于 Linux 的 `$XDG_DATA_HOME/bkmsd/stats`（缺省为 `~/.local/share/bkmsd/stats`）、macOS 的 `~/Library/Application Support/bkmsd/stats` 或 Windows 的 `%LOCALAPPDATA%\bkmsd\stats`。配置中的 `directory` 优先，按配置文件相对路径解析。也可用绝对路径环境变量 `BKMSD_STATS_DIR` 指定。查询和代理应使用同一统计目录。
+
+流量是程序观测到的 HTTP 正文或透传隧道字节。分片并发、重试和缓存有各自的计数口径。TLS、TCP 和 IP 开销未纳入网卡层测量。缺少可比的单流基准时，加速收益显示 `N/A`。[统计架构](docs/architecture.md#统计与监控)
+
 ## 许可证
 
 BKMSD 采用双许可证，可任选 MIT 或 Apache-2.0。第三方依赖遵循各自的许可证。
