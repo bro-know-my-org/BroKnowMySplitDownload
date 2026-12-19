@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn retry_and_clear_keep_unrelated_late_traffic_once() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("traffic.sqlite3");
+        let path = dir.path().canonicalize().unwrap().join("traffic.sqlite3");
         let mut first = Store::writer(&path, 8).unwrap();
         let mut second = Store::writer(&path, 8).unwrap();
         let at = now().unwrap().div_euclid(900) * 900 - 1800;
@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn basic_mode_persists_aggregate_observations_without_task_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("traffic.sqlite3");
+        let path = dir.path().canonicalize().unwrap().join("traffic.sqlite3");
         let mut db = Store::writer(&path, 8).unwrap();
         let mut batch = db.batch(0, Retention::default()).unwrap();
         let at = now().unwrap();

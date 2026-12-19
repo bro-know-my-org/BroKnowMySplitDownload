@@ -48,7 +48,7 @@ impl User {
         // SAFETY: token points to initialized writable storage for a process token.
         check_success(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
         // SAFETY: the first call queries the buffer size; the second writes into aligned storage.
-        let result = unsafe {
+        unsafe {
             let mut length = 0;
             GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length);
             let mut buffer = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
@@ -62,8 +62,7 @@ impl User {
             let checked = check_success(result).map(|()| Self(buffer));
             CloseHandle(token);
             checked
-        };
-        result
+        }
     }
 
     fn sid(&self) -> PSID {
