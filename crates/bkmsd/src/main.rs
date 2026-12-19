@@ -321,6 +321,7 @@ async fn main() -> Result<()> {
         _ => None,
     };
     let reporter = telemetry::Reporter::new(seconds > 0, settings.stats, entry);
+    let runtime = stats::runtime::Runtime::start(reporter.2.clone());
     let task = execute(
         cli.command,
         config,
@@ -339,6 +340,7 @@ async fn main() -> Result<()> {
         pruning,
     )
     .await;
+    runtime.finish().await;
     result
 }
 
