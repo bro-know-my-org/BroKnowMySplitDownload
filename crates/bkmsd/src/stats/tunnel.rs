@@ -58,3 +58,33 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Meter<'_, T> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
+
+/// Tokio's file writer accepts a buffer before the blocking write completes.
+pub struct FileMeter<'a> {
+    pub stream: tokio::fs::File,
+    pub task: &'a Task,
+    pub pending: usize,
+}
+
+impl AsyncWrite for FileMeter<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = std::task::ready!(Pin::new(&mut self.stream).poll_write(cx, buffer))?;
+        self.task.delivered(self.pending as u64, true);
+        self.pending = written;
+        Poll::Ready(Ok(written))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+        let bytes = std::mem::take(&mut self.pending);
+        self.task.delivered(bytes as u64, true);
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}

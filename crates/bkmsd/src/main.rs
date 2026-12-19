@@ -317,6 +317,7 @@ async fn main() -> Result<()> {
     let entry = match &cli.command {
         Command::Forward { check: false, .. } => Some(stats::model::Entry::Forward),
         Command::Serve { check: false, .. } => Some(stats::model::Entry::Serve),
+        Command::Download { .. } => Some(stats::model::Entry::Download),
         _ => None,
     };
     let reporter = telemetry::Reporter::new(seconds > 0, settings.stats, entry);
@@ -406,13 +407,16 @@ async fn execute(
             ..
         } => {
             download::download(
-                Engine::new(config)?,
-                url,
-                output,
-                sha256,
-                cache_dir,
-                resume,
+                reporter.attach(Engine::new(config)?),
+                download::Options {
+                    url,
+                    output,
+                    sha256,
+                    cache_dir,
+                    resume,
+                },
                 reporting,
+                reporter,
             )
             .await
         }
