@@ -98,7 +98,8 @@ def main(dist):
         require(windows or os.access(exe, os.X_OK), f"Not executable: {exe}")
 
         def run(*args):
-            return subprocess.run([exe, *args], cwd=root, check=True, timeout=15,
+            env = {**os.environ, "BKMSD_STATS_DIR": str(root / "stats-smoke")}
+            return subprocess.run([exe, *args], cwd=root, env=env, check=True, timeout=15,
                                   stdout=subprocess.PIPE, text=True).stdout.strip()
 
         version = run("--version")
@@ -117,6 +118,14 @@ def main(dist):
             added = set(root.parent.rglob("*")) - before
             require(not added, f"{command} --check created {added}")
         verify_download(run, root)
+        stats = json.loads(run("stats", "total", "--json"))
+        require(stats["schema_version"] == 1 and
+                stats["data"]["metrics"]["file_written_bytes"] == 8192,
+                "Packaged executable did not persist download statistics")
+        status = json.loads(run("status", "--json"))
+        require(status["data"]["database"]["state"] == "ready" and
+                status["data"]["ipc_state"] == "offline" and not status["data"]["online"],
+                "Online or database status is incorrect after the download exits")
     print(f"Smoke test passed for {package.name}")
 
 

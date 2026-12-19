@@ -46,7 +46,10 @@ jobs:
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - name: Test workspace, private IPC, and telemetry
+        env:
+          BKMSD_STATS_DIR: ${{ runner.temp }}/bkmsd-stats-ci
+        run: cargo test --locked --workspace
       - run: cargo build --locked --release
       - uses: actions/setup-python@v5
         with:
