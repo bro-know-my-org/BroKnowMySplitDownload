@@ -10,26 +10,38 @@ use ratatui::{
 };
 
 use super::{
-    Data, LiveStatus, Page, State,
+    Data, I18n, LiveStatus, Page, State,
     display::{bytes, clean, percent, speed, uptime},
     rows::Rows,
 };
 
-const HELP: &str = "1–7 / Tab / Shift+Tab    Switch pages\n↑ ↓ / j k / PgUp PgDn   Move or scroll\nEnter / Esc             Details / back\n/                       Search rows\ns / f                   Cycle sort / filter\np / Space               Pause or resume polling\nr                       Refresh live and history\n? / F1                  Help\nq / Ctrl+C              Quit";
+const HELP: [(&str, &str); 10] = [
+    ("1–7/Tab/Shift+Tab", "tui.help.pages"),
+    ("L", "tui.help.language"),
+    ("↑/↓ j/k PgUp/PgDn", "tui.help.move"),
+    ("Enter / Esc", "tui.help.details"),
+    ("/", "tui.help.search"),
+    ("s / f", "tui.help.sort_filter"),
+    ("p / Space", "tui.help.pause"),
+    ("r", "tui.help.refresh"),
+    ("? / F1", "tui.help.open"),
+    ("q / Ctrl+C", "tui.help.quit"),
+];
 
-fn live_label(status: &LiveStatus, count: usize) -> String {
+fn live_label(i18n: I18n, status: &LiveStatus, count: usize) -> String {
     match status {
-        LiveStatus::Pending => "Reading live data…".into(),
-        LiveStatus::Ready if count == 0 => "No live instances · history mode".into(),
-        LiveStatus::Ready => format!("Live · {count}"),
-        LiveStatus::Partial => format!("IPC partial · {count} responding"),
-        LiveStatus::Cached => format!("IPC unavailable · {count} cached"),
-        LiveStatus::Unavailable => "IPC unavailable".into(),
+        LiveStatus::Pending => i18n.text("tui.live.pending").into(),
+        LiveStatus::Ready if count == 0 => i18n.text("tui.live.empty").into(),
+        LiveStatus::Ready => message!(i18n, "tui.live.ready", count = count),
+        LiveStatus::Partial => message!(i18n, "tui.live.partial", count = count),
+        LiveStatus::Cached => message!(i18n, "tui.live.cached", count = count),
+        LiveStatus::Unavailable => i18n.text("tui.live.unavailable").into(),
     }
 }
 
 pub(super) fn render(frame: &mut Frame, state: &mut State, data: &Data, color: bool) {
     let area = frame.area();
+    let i18n = state.i18n;
     let accent = if color {
         Style::default().fg(Color::Cyan)
     } else {
@@ -37,67 +49,64 @@ pub(super) fn render(frame: &mut Frame, state: &mut State, data: &Data, color: b
     };
     let heading = accent.add_modifier(Modifier::BOLD);
     let page = state.availability();
-    let live_status = live_label(&state.live_status, data.live.len());
+    let live_status = live_label(i18n, &state.live_status, data.live.len());
     let status = if state.paused {
-        format!("Paused · {live_status}")
+        message!(i18n, "tui.live.paused", status = live_status)
     } else {
         live_status
     };
     let history_warning = if !page.failed || state.page() == Page::Active {
         None
     } else if page.loaded {
-        Some("History refresh failed · cached data")
+        Some(i18n.text("tui.history.cached"))
     } else {
-        Some("Historical data unavailable")
+        Some(i18n.text("tui.history.unavailable"))
     };
-    let tabs = if area.width >= 89 {
-        Line::from(
-            Page::TITLES
-                .iter()
-                .enumerate()
-                .map(|(index, title)| {
-                    let style = if index == state.tab {
-                        heading.add_modifier(Modifier::REVERSED)
-                    } else {
-                        Style::default()
-                    };
-                    Span::styled(format!(" {} {title} ", index + 1), style)
-                })
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        Line::styled(
-            format!(
-                "BKMSD  {} {}   [Tab]",
-                state.tab + 1,
-                Page::TITLES[state.tab]
-            ),
-            heading,
-        )
-    };
-    frame.render_widget(tabs, row(area, 0));
+    frame.render_widget(tabs(state, area.width, heading), row(area, 0));
     if area.height < 3 {
         let status = if history_warning.is_some() {
-            format!("History failed · {status}")
+            message!(i18n, "tui.history.failed", status = status)
         } else {
             status
         };
         frame.render_widget(Paragraph::new(status), row(area, 1));
         return;
     }
-    let footer = if state.searching {
-        format!("/ {}▏", clean(&state.query))
-    } else if !state.query.is_empty() {
-        format!("/ {}  |  {status}", clean(&state.query))
-    } else if area.width >= 60 {
-        format!("{status}  |  ? help  r refresh  p pause  q quit")
+    let footer = row(area, area.height - 1);
+    if state.searching || !state.query.is_empty() {
+        let query = clean(&state.query);
+        let footer_text = if state.searching {
+            format!("/ {query}▏")
+        } else {
+            format!("/ {query}  |  {status}")
+        };
+        frame.render_widget(Paragraph::new(footer_text).style(accent), footer);
     } else {
-        format!("{status}   ? Help")
-    };
-    frame.render_widget(
-        Paragraph::new(footer).style(accent),
-        row(area, area.height - 1),
-    );
+        let shortcuts = Line::styled(i18n.text("tui.footer.shortcuts"), accent);
+        let shortcuts = if Line::raw(&status).width() + 2 + shortcuts.width() <= area.width as usize
+        {
+            shortcuts
+        } else {
+            Line::styled("?  L", accent)
+        };
+        let hint_width = (shortcuts.width() as u16).min(footer.width);
+        let status_width = footer.width.saturating_sub(hint_width + 1);
+        frame.render_widget(
+            Line::styled(status, accent),
+            Rect {
+                width: status_width,
+                ..footer
+            },
+        );
+        frame.render_widget(
+            shortcuts,
+            Rect {
+                x: footer.right() - hint_width,
+                width: hint_width,
+                ..footer
+            },
+        );
+    }
     let mut body = slice(area, 1, area.height - 2);
     if let Some(warning) = history_warning
         && (page.loaded || state.page() == Page::Overview)
@@ -111,38 +120,60 @@ pub(super) fn render(frame: &mut Frame, state: &mut State, data: &Data, color: b
         let message = if let Some(warning) = history_warning {
             warning
         } else if page.failed {
-            "Live data unavailable"
+            i18n.text("tui.live.failed")
         } else if state.paused {
-            "Refresh or resume to load this page"
+            i18n.text("tui.page.paused")
         } else {
-            "Waiting for page data…"
+            i18n.text("tui.page.waiting")
         };
         frame.render_widget(Paragraph::new(message), body);
     } else {
         table(frame, body, state, data, heading);
     }
     if state.help {
-        overlay(
-            frame,
-            body,
-            " Help ",
-            HELP,
-            &mut state.detail_scroll,
-            heading,
-        );
+        help(frame, body, i18n, &mut state.detail_scroll, heading);
     } else if let Some(detail) = &state.detail {
         overlay(
             frame,
             body,
-            " Details · Esc ",
-            &detail.join("\n"),
+            i18n.text("tui.dialog.details"),
+            detail.detail(i18n),
             &mut state.detail_scroll,
             heading,
         );
     }
 }
 
+fn tabs(state: &State, width: u16, heading: Style) -> Line<'static> {
+    let spans: Vec<_> = Page::TITLE_KEYS
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let style = if index == state.tab {
+                heading.add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Span::styled(format!(" {} {} ", index + 1, state.i18n.text(key)), style)
+        })
+        .collect();
+    let line = Line::from(spans);
+    if line.width() <= width as usize {
+        line
+    } else {
+        Line::styled(
+            format!(
+                "BKMSD  {} {}   [Tab / L]",
+                state.tab + 1,
+                state.i18n.text(Page::TITLE_KEYS[state.tab])
+            ),
+            heading,
+        )
+    }
+}
+
 fn overview(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, heading: Style) {
+    let i18n = state.i18n;
     let sum = |get: fn(&super::Snapshot) -> u64| {
         data.live.iter().map(get).fold(0u64, u64::saturating_add)
     };
@@ -153,26 +184,45 @@ fn overview(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, headi
             .saturating_add(m.tunnel_upload_bytes);
         format!("↓ {}  ↑ {}", bytes(down), bytes(up))
     };
-    let mut lines = vec![Line::styled("Traffic · payload and tunnel bytes", heading)];
+    let mut lines = vec![Line::styled(i18n.text("tui.overview.traffic"), heading)];
     if state.availability().loaded {
         lines.extend([
-            Line::raw(format!("Today      {}", traffic(data.today))),
-            Line::raw(format!("All time   {}", traffic(data.total))),
-            Line::raw(format!(
-                "Today segmented share  {}",
-                share(data.today.segment_bytes, data.today.stream_bytes)
+            Line::raw(message!(
+                i18n,
+                "tui.overview.today",
+                traffic = traffic(data.today)
             )),
-            Line::raw(format!(
-                "Today  {} retries · {} limits · {} errors",
-                data.today.retry_requests, data.today.rate_limits, data.today.errors
+            Line::raw(message!(
+                i18n,
+                "tui.overview.total",
+                traffic = traffic(data.total)
             )),
-            Line::raw(format!(
-                "Dropped statistics records  {}",
-                data.total.dropped_records
+            Line::raw(message!(
+                i18n,
+                "tui.overview.segment_share",
+                share = percent(
+                    i18n,
+                    data.today.segment_bytes,
+                    data.today
+                        .segment_bytes
+                        .saturating_add(data.today.stream_bytes)
+                )
+            )),
+            Line::raw(message!(
+                i18n,
+                "tui.overview.events",
+                retries = data.today.retry_requests,
+                limits = data.today.rate_limits,
+                errors = data.today.errors
+            )),
+            Line::raw(message!(
+                i18n,
+                "tui.overview.dropped",
+                count = data.total.dropped_records
             )),
         ]);
     } else {
-        lines.push(Line::raw("Today and all time   N/A"));
+        lines.push(Line::raw(i18n.text("tui.overview.unavailable")));
     }
     if !data.live.is_empty() {
         let shortest = data
@@ -197,9 +247,9 @@ fn overview(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, headi
             [
                 Line::styled(
                     if state.live_status == LiveStatus::Cached {
-                        format!("Cached uptime {elapsed}")
+                        message!(i18n, "tui.overview.cached_uptime", elapsed = elapsed)
                     } else {
-                        format!("Running · uptime {elapsed}")
+                        message!(i18n, "tui.overview.uptime", elapsed = elapsed)
                     },
                     heading,
                 ),
@@ -208,11 +258,12 @@ fn overview(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, headi
                     speed(sum(|item| item.speed.download_bytes_per_sec)),
                     speed(sum(|item| item.speed.upload_bytes_per_sec))
                 )),
-                Line::raw(format!(
-                    "{} tasks · {} connections · {} tunnels",
-                    sum(|item| item.active_tasks),
-                    sum(|item| item.active_connections),
-                    sum(|item| item.active_tunnels)
+                Line::raw(message!(
+                    i18n,
+                    "tui.live.activity",
+                    tasks = sum(|item| item.active_tasks),
+                    connections = sum(|item| item.active_connections),
+                    tunnels = sum(|item| item.active_tunnels)
                 )),
                 Line::raw(""),
             ],
@@ -232,11 +283,17 @@ fn overview(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, headi
         slice(area, 0, text_height),
     );
     if chart_height > 0 {
-        trend(frame, slice(area, text_height, chart_height), data, heading);
+        trend(
+            frame,
+            slice(area, text_height, chart_height),
+            data,
+            i18n,
+            heading,
+        );
     }
 }
 
-fn trend(frame: &mut Frame, area: Rect, data: &Data, style: Style) {
+fn trend(frame: &mut Frame, area: Rect, data: &Data, i18n: I18n, style: Style) {
     let Some(last) = data
         .live
         .iter()
@@ -244,7 +301,7 @@ fn trend(frame: &mut Frame, area: Rect, data: &Data, style: Style) {
         .map(|sample| sample.at)
         .max()
     else {
-        frame.render_widget(Paragraph::new("Waiting for speed samples"), area);
+        frame.render_widget(Paragraph::new(i18n.text("tui.chart.waiting")), area);
         return;
     };
     let first = last.saturating_sub(59);
@@ -301,9 +358,13 @@ fn trend(frame: &mut Frame, area: Rect, data: &Data, style: Style) {
         })
         .collect();
     let chart = Chart::new(datasets)
-        .block(Block::bordered().title(" Speed · last 60s   ⠉ Down  • Up "))
+        .block(Block::bordered().title(i18n.text("tui.chart.title")))
         .legend_position(None)
-        .x_axis(Axis::default().bounds([0., 59.]).labels(["−59s", "now"]))
+        .x_axis(
+            Axis::default()
+                .bounds([0., 59.])
+                .labels(["−59s", i18n.text("tui.chart.now")]),
+        )
         .y_axis(
             Axis::default()
                 .bounds([0., max as f64])
@@ -314,38 +375,55 @@ fn trend(frame: &mut Frame, area: Rect, data: &Data, style: Style) {
 
 fn table(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, style: Style) {
     let page = state.page();
+    let i18n = state.i18n;
     let rows = Rows::new(state, data);
     let mut top = match page {
-        Page::Active => vec![format!(
-            "{} tracked rows · {} connections · {} tunnels",
-            rows.items.len(),
-            data.live
+        Page::Active => vec![message!(
+            i18n,
+            "tui.active.summary",
+            rows = rows.items.len(),
+            connections = data
+                .live
                 .iter()
                 .map(|item| item.active_connections)
                 .fold(0u64, u64::saturating_add),
-            data.live
+            tunnels = data
+                .live
                 .iter()
                 .map(|item| item.active_tunnels)
                 .fold(0u64, u64::saturating_add)
         )],
         Page::Acceleration if data.acceleration.reasons.is_empty() => {
-            vec!["No recorded reasons for bypass or fallback".into()]
+            vec![i18n.text("tui.acceleration.no_reasons").into()]
         }
-        Page::Service => vec![format!(
-            "BKMSD {} · {}",
-            env!("CARGO_PKG_VERSION"),
-            live_label(&state.live_status, data.live.len())
+        Page::Service => vec![message!(
+            i18n,
+            "tui.service.summary",
+            version = env!("CARGO_PKG_VERSION"),
+            status = live_label(i18n, &state.live_status, data.live.len())
         )],
         _ => Vec::new(),
     };
-    let searching = !state.query.is_empty() || (!rows.filter.is_empty() && rows.filter != "All");
-    if !rows.sort.is_empty() {
-        top.push(format!(
-            "Sort  {}   Filter  {}   ·   {} rows",
-            rows.sort,
-            rows.filter,
-            rows.items.len()
-        ));
+    let searching = !state.query.is_empty() || rows.filter_active;
+    if let (Some(sort), Some(filter)) = (rows.sort, rows.filter) {
+        let labels = message!(
+            i18n,
+            "tui.table.selection",
+            sort = sort,
+            filter = filter,
+            count = rows.items.len()
+        );
+        let labels = if Line::raw(&labels).width() <= area.width as usize {
+            labels
+        } else {
+            message!(
+                i18n,
+                "tui.table.selection_compact",
+                sort = sort,
+                filter = filter
+            )
+        };
+        top.push(labels);
     }
     let keep = area.height.saturating_sub(3) as usize;
     top.truncate(keep);
@@ -354,16 +432,16 @@ fn table(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, style: S
     let area = slice(area, offset, area.height - offset);
     if rows.items.is_empty() {
         let empty = if searching {
-            "No matches in the loaded rows"
+            i18n.text("tui.empty.matches")
         } else {
             match page {
-                Page::Active if data.live.is_empty() => "No live instances",
-                Page::Active => "No tracked activity",
-                Page::History => "No recorded downloads",
-                Page::Domains => "No recorded domains",
-                Page::Acceleration => "No recorded decision reasons",
-                Page::Errors => "No recorded errors",
-                _ => "No service information",
+                Page::Active if data.live.is_empty() => i18n.text("tui.empty.instances"),
+                Page::Active => i18n.text("tui.empty.activity"),
+                Page::History => i18n.text("tui.empty.downloads"),
+                Page::Domains => i18n.text("tui.empty.domains"),
+                Page::Acceleration => i18n.text("tui.empty.decisions"),
+                Page::Errors => i18n.text("tui.empty.errors"),
+                _ => i18n.text("tui.empty.service"),
             }
         };
         frame.render_widget(Paragraph::new(empty), area);
@@ -373,49 +451,62 @@ fn table(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, style: S
 
     state.selected = state.selected.min(rows.items.len() - 1);
     if area.height == 1 {
-        let cells = rows.items[state.selected].cells(false, page);
+        let cells = rows.items[state.selected].cells(i18n, 3, false, page);
         frame.render_widget(Paragraph::new(cells.join(" · ")).style(style), area);
         return;
     }
     let columns: &[(&str, u16)] = match page {
         Page::Active => &[
-            ("Task / domain", 0),
-            ("Speed", 12),
-            ("Progress", 28),
-            ("Method", 10),
-            ("Seg / max", 9),
-            ("Elapsed", 8),
-            ("State", 8),
+            ("tui.column.task", 0),
+            ("tui.column.speed", 12),
+            (
+                "tui.column.progress",
+                if area.width >= 60 { 28 } else { 14 },
+            ),
+            ("tui.column.method", 10),
+            ("tui.column.concurrency", 9),
+            ("tui.column.elapsed", 8),
+            ("tui.column.state", 8),
         ],
         Page::History | Page::Errors => &[
-            ("Task / domain", 0),
-            ("Status", 13),
-            ("Delivered", 10),
-            ("Ended", 18),
-            ("Elapsed", 8),
-            ("Average", 12),
-            ("Method", 10),
+            ("tui.column.task", 0),
+            ("tui.column.status", 13),
+            ("tui.column.delivered", 10),
+            ("tui.column.ended", 18),
+            ("tui.column.elapsed", 8),
+            ("tui.column.average", 12),
+            ("tui.column.method", 10),
         ],
         Page::Domains => &[
-            ("Domain", 0),
-            ("Download", 10),
-            ("Upload", 10),
-            ("Requests", 8),
-            ("Files", 5),
-            ("Accel", 6),
-            ("Retry/req", 9),
-            ("Limits", 6),
+            ("tui.column.domain", 0),
+            ("tui.column.download", 10),
+            ("tui.column.upload", 10),
+            ("tui.column.requests", 8),
+            ("tui.column.files", 5),
+            ("tui.column.accelerated", 6),
+            ("tui.column.retry_share", 9),
+            ("tui.column.limits", 6),
         ],
         Page::Acceleration => &[
-            ("Measurement / decision reason", area.width / 2),
-            ("Value", 0),
+            ("tui.column.measurement", area.width / 2),
+            ("tui.column.value", 0),
         ],
-        _ => &[("Item", area.width / 3), ("Value", 0)],
+        _ => &[("tui.column.item", area.width / 3), ("tui.column.value", 0)],
     };
+    let columns: Vec<_> = columns
+        .iter()
+        .map(|&(key, width)| {
+            let title = i18n.text(key);
+            let width = if width == 0 {
+                0
+            } else {
+                width.max(Line::raw(title).width() as u16)
+            };
+            (title, width)
+        })
+        .collect();
     let mut count = 1;
-    let mut remaining = area
-        .width
-        .saturating_sub(if page == Page::Service { 14 } else { 16 });
+    let mut remaining = area.width.saturating_sub(12);
     for &(_, width) in &columns[1..] {
         if width + 1 > remaining {
             break;
@@ -434,7 +525,10 @@ fn table(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, style: S
         .skip(first)
         .take(height)
         .map(|(index, item)| {
-            let cells = item.cells(count > 3, page).into_iter().take(count);
+            let cells = item
+                .cells(i18n, count, area.width >= 60, page)
+                .into_iter()
+                .take(count);
             let selected = if index == state.selected {
                 Style::default().add_modifier(Modifier::REVERSED)
             } else {
@@ -452,11 +546,28 @@ fn table(frame: &mut Frame, area: Rect, state: &mut State, data: &Data, style: S
     frame.render_widget(Table::new(visible, widths).header(header), area);
 }
 
-fn share(segment: u64, stream: u64) -> String {
-    percent(segment, segment.saturating_add(stream))
+fn help(frame: &mut Frame, area: Rect, i18n: I18n, scroll: &mut u16, style: Style) {
+    let (dialog, block) = dialog(frame, area, i18n.text("tui.dialog.help"), style);
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+    *scroll = (*scroll).min((HELP.len() as u16).saturating_sub(inner.height.max(1)));
+    let keys = HELP
+        .iter()
+        .map(|(keys, _)| Line::raw(*keys).width())
+        .max()
+        .unwrap_or(0) as u16;
+    let widths = [
+        Constraint::Length(keys.min(inner.width / 2)),
+        Constraint::Fill(1),
+    ];
+    let rows = HELP
+        .iter()
+        .skip(*scroll as usize)
+        .map(|&(keys, key)| Row::new([keys, i18n.text(key)]));
+    frame.render_widget(Table::new(rows, widths), inner);
 }
 
-fn overlay(frame: &mut Frame, area: Rect, title: &str, text: &str, scroll: &mut u16, style: Style) {
+fn dialog(frame: &mut Frame, area: Rect, title: &str, style: Style) -> (Rect, Block<'static>) {
     let width = area.width.min(84);
     let dialog = Rect::new(
         area.x + (area.width - width) / 2,
@@ -466,12 +577,25 @@ fn overlay(frame: &mut Frame, area: Rect, title: &str, text: &str, scroll: &mut 
     );
     frame.render_widget(Clear, dialog);
     let block = if dialog.width >= 10 && dialog.height >= 3 {
-        Block::bordered().title(Line::styled(title, style))
+        Block::bordered().title(Line::styled(title.to_owned(), style))
     } else {
         Block::default()
     };
+    (dialog, block)
+}
+
+fn overlay(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    lines: Vec<String>,
+    scroll: &mut u16,
+    style: Style,
+) {
+    let (dialog, block) = dialog(frame, area, title, style);
     let inner = block.inner(dialog);
-    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    let paragraph = Paragraph::new(lines.into_iter().map(Line::raw).collect::<Vec<_>>())
+        .wrap(Wrap { trim: false });
     let lines = paragraph.line_count(inner.width.max(1));
     *scroll = (*scroll).min(
         lines

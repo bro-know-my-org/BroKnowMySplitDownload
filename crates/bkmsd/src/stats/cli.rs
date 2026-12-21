@@ -893,7 +893,7 @@ pub async fn tui(
     ca_dir: Option<PathBuf>,
     i18n: I18n,
 ) -> Result<()> {
-    use super::tui::{AccelerationView, Data, DomainView, Page};
+    use super::tui::{AccelerationView, Data, DatabaseState, DomainView, Page, ServiceRow};
     let root = paths::root(&settings, i18n)?;
     let retention = retention(&settings);
     tui::run(
@@ -914,27 +914,24 @@ pub async fn tui(
                     let stored = reader(&root, i18n);
                     if page == Page::Service {
                         let database = match &stored {
-                            Ok(Some(_)) => "ready",
-                            Ok(None) => "absent",
-                            Err(_) => "unavailable",
+                            Ok(Some(_)) => DatabaseState::Ready,
+                            Ok(None) => DatabaseState::Absent,
+                            Err(_) => DatabaseState::Unavailable,
                         };
                         data.service = vec![
-                            ("Version".into(), env!("CARGO_PKG_VERSION").into()),
-                            ("Configured statistics mode".into(), format!("{mode:?}")),
-                            (
-                                "Database".into(),
-                                format!("{} · {}", database, bytes(database_size(&root))),
-                            ),
-                            (
-                                "Statistics sampling".into(),
-                                format!("{sample}s · SQLite flush {flush}s"),
-                            ),
+                            ServiceRow::Version,
+                            ServiceRow::Mode(mode),
+                            ServiceRow::Database {
+                                state: database,
+                                size: bytes(database_size(&root)),
+                            },
+                            ServiceRow::Sampling { sample, flush },
                         ];
-                        data.service
-                            .extend(super::doctor::ca_summary(ca_dir).into_iter().map(|check| {
-                                let (label, message) = check.render(i18n);
-                                (label.to_owned(), message)
-                            }));
+                        data.service.extend(
+                            super::doctor::ca_summary(ca_dir)
+                                .into_iter()
+                                .map(ServiceRow::Diagnostic),
+                        );
                         return Ok(data);
                     }
                     let Some(store) = stored? else {
@@ -1023,6 +1020,7 @@ pub async fn tui(
                 })
             }
         },
+        i18n,
     )
     .await
 }

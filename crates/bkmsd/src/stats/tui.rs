@@ -13,11 +13,22 @@ use futures_util::StreamExt;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::time::{Instant, sleep_until};
 
-use super::model::{Metrics, Snapshot, TaskRecord};
+use super::model::{Metrics, Mode, Snapshot, TaskRecord};
+use crate::i18n::I18n;
+
+macro_rules! message {
+    ($i18n:expr, $key:literal, $($name:ident = $value:expr),+ $(,)?) => {
+        $i18n.format($key, &[$((stringify!($name), &$value)),+])
+    };
+}
 
 mod display;
 mod rows;
+#[cfg(test)]
+mod tests;
 mod view;
+
+use super::labels::{entry, error, method, mode, outcome, reason};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Page {
@@ -40,14 +51,14 @@ impl Page {
         Self::Errors,
         Self::Service,
     ];
-    const TITLES: [&str; 7] = [
-        "Overview",
-        "Active",
-        "History",
-        "Domains",
-        "Acceleration",
-        "Errors",
-        "Service",
+    const TITLE_KEYS: [&str; 7] = [
+        "tui.page.overview",
+        "tui.page.active",
+        "tui.page.history",
+        "tui.page.domains",
+        "tui.page.acceleration",
+        "tui.page.errors",
+        "tui.page.service",
     ];
 }
 
@@ -62,10 +73,26 @@ pub struct Data {
     pub domains: Vec<DomainView>,
     pub acceleration: AccelerationView,
     pub errors: Vec<TaskRecord>,
-    pub service: Vec<(String, String)>,
+    pub service: Vec<ServiceRow>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug)]
+pub enum ServiceRow {
+    Version,
+    Mode(Mode),
+    Database { state: DatabaseState, size: String },
+    Sampling { sample: u64, flush: u64 },
+    Diagnostic(super::doctor::CaDiagnostic),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DatabaseState {
+    Ready,
+    Absent,
+    Unavailable,
+}
+
+#[derive(Clone, Default)]
 pub struct DomainView {
     pub domain: String,
     pub download_bytes: u64,
@@ -91,6 +118,7 @@ pub struct AccelerationView {
     pub estimate: Option<AccelerationEstimate>,
 }
 
+#[derive(Clone, Copy)]
 pub struct AccelerationEstimate {
     pub samples: u64,
     pub baseline_bytes_per_sec: u64,
@@ -123,6 +151,7 @@ impl Data {
 
 #[derive(Default)]
 struct State {
+    i18n: I18n,
     tab: usize,
     selected: usize,
     sort: usize,
@@ -131,7 +160,7 @@ struct State {
     searching: bool,
     paused: bool,
     help: bool,
-    detail: Option<Vec<String>>,
+    detail: Option<rows::Item<'static>>,
     detail_scroll: u16,
     pages: [Availability; 7],
     live_status: LiveStatus,
@@ -153,7 +182,7 @@ enum LiveStatus {
     Unavailable,
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Action {
     None,
     Refresh,
@@ -221,6 +250,10 @@ impl State {
         if key.code == Char('q') {
             return Action::Quit;
         }
+        if key.code == Char('L') && key.kind == KeyEventKind::Press {
+            self.i18n = self.i18n.toggle();
+            return Action::None;
+        }
         if self.help || self.detail.is_some() {
             match key.code {
                 Esc | Char('?') => {
@@ -286,7 +319,7 @@ impl State {
                 self.detail = rows::Rows::new(self, data)
                     .items
                     .get(self.selected)
-                    .map(rows::Item::detail);
+                    .map(rows::Item::snapshot);
                 self.detail_scroll = 0;
             }
             _ => {}
@@ -308,9 +341,10 @@ impl Drop for RestoreTerminal {
 pub async fn run(
     refresh_secs: u64,
     mut load: impl AsyncFnMut(Page, bool) -> Result<Data>,
+    i18n: I18n,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        bail!("bkmsd tui requires an interactive terminal");
+        bail!("{}", i18n.text("tui.error.terminal_required"));
     }
     enable_raw_mode()?;
     let _restore = RestoreTerminal;
@@ -319,7 +353,10 @@ pub async fn run(
     let mut events = EventStream::new();
     let interrupt = shutdown();
     tokio::pin!(interrupt);
-    let mut state = State::default();
+    let mut state = State {
+        i18n,
+        ..State::default()
+    };
     let mut data = Data::default();
     let mut force = true;
     let mut tick = Instant::now();
@@ -383,7 +420,7 @@ pub async fn run(
                     tick = if !state.paused && state.tab != page_index {
                         Instant::now()
                     } else {
-                        Instant::now().checked_add(refresh).context("TUI refresh interval is too large")?
+                        Instant::now().checked_add(refresh).context(state.i18n.text("tui.error.refresh_interval"))?
                     };
                     break;
                 }
