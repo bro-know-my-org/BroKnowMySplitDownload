@@ -322,3 +322,264 @@ async fn failed_bench_reports_before_headers() {
     assert_eq!(row["stats"]["requests"], 2);
     assert_eq!(row["bytes"], 0);
 }
+
+fn help_process(root: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_bkmsd"));
+    command
+        .current_dir(root)
+        .env_remove("BKMSD_LANG")
+        .env("LC_ALL", "C")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .env("BKMSD_STATS_DIR", root.join("unused-stats"));
+    command
+}
+
+fn stdout(output: std::process::Output) -> String {
+    assert!(output.status.success(), "{:?}", output);
+    assert!(output.stderr.is_empty(), "{:?}", output);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn help_uses_flag_environment_and_config_and_keeps_clap_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("pref.toml"), "[ui]\nlanguage = 'ZH_cn'\n").unwrap();
+    let command = || help_process(root);
+    for (env, args, expected) in [
+        (
+            Some("en-US"),
+            &[
+                "--config=pref.toml",
+                "stats",
+                "export",
+                "--lang=zh-CN",
+                "--help",
+            ][..],
+            "将统计导出为 CSV 或 JSON",
+        ),
+        (
+            Some("EN_us"),
+            &["--config", "pref.toml", "help", "stats", "export"],
+            "Export statistics as CSV or JSON",
+        ),
+        (
+            None,
+            &["--config", "pref.toml", "help", "stats", "export"],
+            "将统计导出为 CSV 或 JSON",
+        ),
+        (
+            Some("not-a-language"),
+            &["--config", "pref.toml", "-h"],
+            "下载或代理 HTTP 文件",
+        ),
+        (
+            Some(""),
+            &["stats", "--config=pref.toml", "-h"],
+            "查询本机流量",
+        ),
+        (
+            Some("en"),
+            &["help", "stats", "--lang", "zh"],
+            "查询本机流量",
+        ),
+        (
+            None,
+            &["stats", "help", "export", "--config", "pref.toml"],
+            "将统计导出为 CSV 或 JSON",
+        ),
+    ] {
+        let mut process = command();
+        if let Some(env) = env {
+            process.env("BKMSD_LANG", env);
+        }
+        let help = stdout(process.args(args).output().unwrap());
+        assert!(help.contains(expected) && help.contains("--lang"), "{help}");
+    }
+    let export_help = stdout(
+        command()
+            .args(["stats", "help", "export", "--lang=zh"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        export_help.contains("[默认值：totals]") && export_help.contains("[可选值：csv, json]")
+    );
+    let english = stdout(
+        command()
+            .args(["--lang", "en", "--version"])
+            .output()
+            .unwrap(),
+    );
+    let chinese = stdout(command().args(["--lang", "zh", "-V"]).output().unwrap());
+    assert_eq!(english, chinese);
+    assert!(english.starts_with("bkmsd "));
+    assert!(
+        stdout(
+            command()
+                .args(["--lang", "zh", "help", "help"])
+                .output()
+                .unwrap()
+        )
+        .contains("显示子命令的帮助")
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn informational_and_invalid_commands_do_not_read_stream_config() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (&["status", "--help"][..], 0),
+        (&["--version"][..], 0),
+        (&["unknown-command"][..], 2),
+    ] {
+        let mut cmd = Command::from(help_process(dir.path()));
+        let mut child = cmd
+            .args(["--config", "/proc/self/fd/0"])
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _held_open = child.stdin.take().unwrap();
+        let result = timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("command waited for configuration input")
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code));
+    }
+}
+
+#[test]
+fn help_tolerates_bad_config_but_normal_execution_rejects_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("broken.toml"), "[ui]\nlanguage = 'unknown'\n").unwrap();
+    std::fs::write(root.join("bad-syntax.toml"), "[invalid").unwrap();
+    for path in ["missing.toml", "broken.toml", "bad-syntax.toml"] {
+        let cmd = || {
+            let mut cmd = help_process(root);
+            cmd.args(["--lang", "zh", "--config", path, "doctor"]);
+            cmd
+        };
+        let help = stdout(cmd().arg("--help").output().unwrap());
+        assert!(help.contains("诊断本机代理"));
+        let run = cmd().arg("--json").output().unwrap();
+        assert_eq!(run.status.code(), Some(1));
+        assert!(run.stdout.is_empty());
+        let error = String::from_utf8(run.stderr).unwrap();
+        assert!(error.contains("配置") && !error.contains(path) && !error.contains("unknown"));
+    }
+    let invalid = help_process(root)
+        .args(["status", "--lang", "invalid"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn automatic_help_respects_message_locale_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pref.toml"), "[ui]\nlanguage = 'zh'\n").unwrap();
+    for (lc_all, messages, lang, args, expected) in [
+        (
+            "C",
+            "zh_CN.UTF-8",
+            "zh_TW",
+            &[][..],
+            "Download or proxy HTTP files",
+        ),
+        ("", "zh_Hant.UTF-8@pinyin", "C", &[], "下载或代理 HTTP 文件"),
+        (
+            "",
+            "POSIX",
+            "zh_CN.UTF-8",
+            &[],
+            "Download or proxy HTTP files",
+        ),
+        ("", "", "zh_HK.UTF-8", &[], "下载或代理 HTTP 文件"),
+        (
+            "C",
+            "",
+            "zh_CN.UTF-8",
+            &["--config", "pref.toml", "--lang=auto"],
+            "Download or proxy HTTP files",
+        ),
+    ] {
+        let text = stdout(
+            help_process(dir.path())
+                .env("LC_ALL", lc_all)
+                .env("LC_MESSAGES", messages)
+                .env("LANG", lang)
+                .env("LANGUAGE", "fr:en")
+                .args(args)
+                .arg("--help")
+                .output()
+                .unwrap(),
+        );
+        assert!(text.starts_with(expected), "{text}");
+    }
+    let text = stdout(
+        help_process(dir.path())
+            .env("LC_ALL", "zh_CN.UTF-8")
+            .env("BKMSD_LANG", "auto")
+            .arg("--help")
+            .output()
+            .unwrap(),
+    );
+    assert!(text.starts_with("下载或代理 HTTP 文件"));
+}
+
+#[cfg(unix)]
+#[test]
+fn config_help_preserves_non_utf8_paths_in_both_argument_forms() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let filename = OsStr::from_bytes(b"lang-\xff.toml");
+    std::fs::write(dir.path().join(filename), "[ui]\nlanguage='zh'\n").unwrap();
+    let separate = help_process(dir.path())
+        .arg("--config")
+        .arg(filename)
+        .args(["status", "--help"])
+        .output()
+        .unwrap();
+    let joined = help_process(dir.path())
+        .arg(OsStr::from_bytes(b"--config=lang-\xff.toml"))
+        .args(["status", "--help"])
+        .output()
+        .unwrap();
+    let help = stdout(separate);
+    assert_eq!(help, stdout(joined));
+    assert!(help.contains("显示本机代理"));
+    let output = help_process(dir.path())
+        .args(["status", "--"])
+        .arg(OsStr::from_bytes(b"--lang=zh"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn invalid_language_is_rejected_before_nested_help() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["--lang", "invalid", "stats", "--help"][..],
+        &["help", "stats", "--lang=invalid"],
+        &["stats", "help", "export", "--lang", "invalid"],
+        &["--lang=", "--help"],
+    ] {
+        let output = help_process(dir.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--lang"));
+    }
+}

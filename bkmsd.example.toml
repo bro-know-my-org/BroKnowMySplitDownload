@@ -48,3 +48,7 @@ record_filenames = false
 exclude_domains = []
 # Optional private directory, relative to this config file.
 # directory = "monitoring"
+
+[ui]
+# auto follows the system. Set en or zh-CN to choose a display language.
+language = "auto"

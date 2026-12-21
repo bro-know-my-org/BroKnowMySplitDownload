@@ -42,5 +42,8 @@ heap-profile = ["dep:stats_alloc"]
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "termios", "fs"] }
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+sys-locale = "0.3.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

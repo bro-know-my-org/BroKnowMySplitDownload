@@ -1,7 +1,9 @@
 mod cache;
+mod cli_help;
 mod download;
 mod extents;
 mod forward;
+mod i18n;
 mod lifecycle;
 mod persistent;
 mod proxy;
@@ -14,11 +16,18 @@ pub mod stats;
 mod telemetry;
 mod tls;
 
-use std::{net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{
+    ffi::OsString,
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, bail};
 use bkmsd_core::{Config, Engine};
-use clap::{Parser, Subcommand};
+use clap::{FromArgMatches, Parser, Subcommand};
+use i18n::{I18n, Preference};
 use serde::Deserialize;
 
 #[derive(Parser)]
@@ -27,6 +36,8 @@ struct Cli {
     /// Read settings from a TOML file. Command-line values take precedence.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "LANGUAGE")]
+    lang: Option<Preference>,
     /// Disable parallel acceleration.
     #[arg(long, global = true)]
     no_accelerate: bool,
@@ -155,6 +166,13 @@ struct Settings {
     proxy: ProxySettings,
     forward: forward::Options,
     stats: stats::config::Settings,
+    ui: UiSettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct UiSettings {
+    language: Preference,
 }
 
 #[derive(Default, Deserialize)]
@@ -226,13 +244,13 @@ impl FromStr for Size {
 }
 
 impl Cli {
-    fn engine_config(&self, settings: DownloadSettings) -> Result<Config> {
+    fn engine_config(&self, settings: DownloadSettings, i18n: I18n) -> Result<Config> {
         // Clap can validate each side of the subcommand before propagating global flags.
         if self.progressive && self.no_progressive {
-            bail!("--progressive conflicts with --no-progressive");
+            bail!("{}", i18n.text("cli.config.progressive_conflict"));
         }
         if self.adaptive && self.no_adaptive {
-            bail!("--adaptive conflicts with --no-adaptive");
+            bail!("{}", i18n.text("cli.config.adaptive_conflict"));
         }
         let mut config = Config {
             adaptive: self.adaptive || (!self.no_adaptive && settings.adaptive.unwrap_or(false)),
@@ -254,59 +272,124 @@ impl Cli {
             config.threshold = n;
         }
         if let Some(Size(n)) = self.segment_size.or(settings.segment_size) {
-            config.segment_size = n.try_into().context("segment size too large")?;
+            config.segment_size = n
+                .try_into()
+                .context(i18n.text("cli.config.segment_too_large"))?;
         }
         if let Some(Size(n)) = self.window_size.or(settings.window_size) {
-            config.window_size = n.try_into().context("window size too large")?;
+            config.window_size = n
+                .try_into()
+                .context(i18n.text("cli.config.window_too_large"))?;
         }
         Ok(config)
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let mut cli = Cli::parse();
-    let diagnostic = matches!(cli.command, Command::Doctor(_));
-    let mut settings: Settings = match &cli.config {
-        Some(path) => {
-            let input = std::fs::read_to_string(path).map_err(|error| {
-                if diagnostic {
-                    anyhow::anyhow!("configuration cannot be read ({})", error.kind())
-                } else {
-                    anyhow::Error::new(error).context(format!("cannot read {}", path.display()))
-                }
-            })?;
-            let mut settings: Settings = toml::from_str(&input).map_err(|error| {
-                if diagnostic {
-                    anyhow::anyhow!("invalid configuration")
-                } else {
-                    anyhow::Error::new(error).context(format!("invalid config {}", path.display()))
-                }
-            })?;
-            if matches!(cli.command, Command::Serve { .. }) {
-                let base = path.parent().context("invalid config path")?;
-                for dir in [
-                    &mut settings.proxy.cache_dir,
-                    &mut settings.proxy.coalesce_dir,
-                ]
-                .into_iter()
-                .flatten()
+enum ConfigError {
+    Read(io::Error),
+    Parse(toml::de::Error),
+}
+
+impl ConfigError {
+    fn display(self, path: &Path, diagnostic: bool, i18n: I18n) -> anyhow::Error {
+        match self {
+            Self::Read(error) if diagnostic => anyhow::Error::msg(
+                i18n.format("cli.config.diagnostic_read", &[("kind", &error.kind())]),
+            ),
+            Self::Parse(_) if diagnostic => {
+                anyhow::Error::msg(i18n.text("cli.config.diagnostic_parse"))
+            }
+            Self::Read(error) => anyhow::Error::new(error)
+                .context(i18n.format("cli.config.read", &[("path", &path.display())])),
+            Self::Parse(error) => anyhow::Error::new(error)
+                .context(i18n.format("cli.config.parse", &[("path", &path.display())])),
+        }
+    }
+}
+
+fn read_settings(path: &Path) -> Result<Settings, ConfigError> {
+    let input = std::fs::read_to_string(path).map_err(ConfigError::Read)?;
+    toml::from_str(&input).map_err(ConfigError::Parse)
+}
+
+fn parse_startup(mut args: Vec<OsString>) -> Result<(Cli, Settings, I18n)> {
+    use clap::error::ErrorKind;
+
+    cli_help::move_help_preferences(&mut args);
+    let (preferred_language, preferred_config) = cli_help::preferences(&args);
+    let env = std::env::var("BKMSD_LANG")
+        .ok()
+        .and_then(|value| value.parse().ok());
+    let mut system_language = None;
+    let mut system = || *system_language.get_or_insert_with(i18n::system_language);
+    let early = I18n::new(i18n::select(preferred_language, env, None, &mut system));
+    let mut matches = match cli_help::command(early).try_get_matches_from(&args) {
+        Ok(matches) => matches,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) && preferred_language.or(env).is_none()
+                && let Some(path) = preferred_config
+                && path.is_file()
+                && let Ok(settings) = read_settings(&path)
+            {
+                let language = i18n::select(None, None, Some(settings.ui.language), &mut system);
+                if language != early.language()
+                    && let Err(help) =
+                        cli_help::command(I18n::new(language)).try_get_matches_from(args)
                 {
-                    if dir.as_os_str().is_empty() {
-                        bail!("empty proxy storage directory");
-                    }
-                    *dir = base.join(&*dir);
+                    help.exit();
                 }
             }
-            settings
+            error.exit();
         }
+    };
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    let mut settings = match &cli.config {
+        Some(path) => read_settings(path).map_err(|error| {
+            error.display(path, matches!(cli.command, Command::Doctor(_)), early)
+        })?,
         None => Settings::default(),
     };
+    let i18n = I18n::new(i18n::select(
+        cli.lang,
+        env,
+        Some(settings.ui.language),
+        system,
+    ));
+    if let Some(path) = cli
+        .config
+        .as_deref()
+        .filter(|_| matches!(cli.command, Command::Serve { .. }))
+    {
+        let base = path
+            .parent()
+            .context(i18n.text("cli.config.invalid_path"))?;
+        for dir in [
+            &mut settings.proxy.cache_dir,
+            &mut settings.proxy.coalesce_dir,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if dir.as_os_str().is_empty() {
+                bail!("{}", i18n.text("cli.config.empty_proxy_directory"));
+            }
+            *dir = base.join(&*dir);
+        }
+    }
+    Ok((cli, settings, i18n))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let (mut cli, mut settings, i18n) = parse_startup(std::env::args_os().collect())?;
     settings.stats.validate(cli.config.as_deref())?;
     if let Command::Forward { options, .. } = &mut cli.command {
         options.merge(std::mem::take(&mut settings.forward), cli.config.as_deref());
     }
-    let config = cli.engine_config(settings.download)?;
+    let config = cli.engine_config(settings.download, i18n)?;
     let reporting = download::Reporting {
         progress_secs: cli.progress_secs,
         timeout_secs: cli.timeout_secs,
@@ -316,7 +399,7 @@ async fn main() -> Result<()> {
         Command::Download { .. } | Command::Bench { .. }
     ) && (cli.progress_secs != 0 || cli.timeout_secs != 0)
     {
-        bail!("--progress-secs and --timeout-secs apply to download and bench only");
+        bail!("{}", i18n.text("cli.config.reporting_scope"));
     }
     match cli.command {
         Command::Stats(options) => return stats::cli::run(options, settings.stats).await,
@@ -539,7 +622,9 @@ mod tests {
             "3MB",
         ])
         .unwrap();
-        let config = cli.engine_config(settings.download).unwrap();
+        let config = cli
+            .engine_config(settings.download, I18n::default())
+            .unwrap();
         assert!(!config.accelerate);
         assert_eq!(config.concurrency, 2);
         assert_eq!(config.threshold, 3_000_000);
@@ -552,7 +637,7 @@ mod tests {
     fn progressive_uses_engine_default_then_settings_then_flags() {
         let cli = Cli::try_parse_from(["bkmsd", "serve"]).unwrap();
         assert_eq!(
-            cli.engine_config(DownloadSettings::default())
+            cli.engine_config(DownloadSettings::default(), I18n::default())
                 .unwrap()
                 .progressive,
             Config::default().progressive
@@ -563,10 +648,18 @@ mod tests {
                     .unwrap()
                     .download
             };
-            assert_eq!(cli.engine_config(settings()).unwrap().progressive, enabled);
+            assert_eq!(
+                cli.engine_config(settings(), I18n::default())
+                    .unwrap()
+                    .progressive,
+                enabled
+            );
             let override_cli = Cli::try_parse_from(["bkmsd", "serve", flag]).unwrap();
             assert_eq!(
-                override_cli.engine_config(settings()).unwrap().progressive,
+                override_cli
+                    .engine_config(settings(), I18n::default())
+                    .unwrap()
+                    .progressive,
                 !enabled
             );
         }
@@ -576,7 +669,10 @@ mod tests {
         if let Ok(cli) =
             Cli::try_parse_from(["bkmsd", "--progressive", "serve", "--no-progressive"])
         {
-            assert!(cli.engine_config(DownloadSettings::default()).is_err());
+            assert!(
+                cli.engine_config(DownloadSettings::default(), I18n::default())
+                    .is_err()
+            );
         }
     }
 
