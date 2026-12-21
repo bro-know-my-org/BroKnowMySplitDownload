@@ -1,5 +1,6 @@
 use crate::share::Pool;
 use crate::{
+    i18n::I18n,
     stats::{
         delivery::Delivery,
         model::{Entry, ErrorKind},
@@ -8,7 +9,7 @@ use crate::{
 };
 use std::{convert::Infallible, net::SocketAddr};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bkmsd_core::{Body, Engine};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, Uri, header};
@@ -24,8 +25,11 @@ pub async fn serve(
     upstream: Uri,
     pool: Option<Pool>,
     stop: crate::lifecycle::Shutdown,
+    i18n: I18n,
 ) -> Result<()> {
-    let listener = TcpListener::bind(listen).await?;
+    let listener = TcpListener::bind(listen)
+        .await
+        .context(i18n.text("cli.proxy.error.bind"))?;
     let address = listener.local_addr()?;
     eprintln!("Listening on http://{address}");
     reporter.listening(address);
@@ -79,28 +83,28 @@ async fn run(
     .await
 }
 
-pub fn validate(listen: SocketAddr, upstream: &Uri) -> Result<()> {
+pub fn validate(listen: SocketAddr, upstream: &Uri, i18n: I18n) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
-        "proxy requires a loopback address"
+        i18n.text("cli.proxy.error.loopback")
     );
-    validate_origin(upstream)
+    validate_origin(upstream, i18n)
 }
 
-fn validate_origin(uri: &Uri) -> Result<()> {
+fn validate_origin(uri: &Uri, i18n: I18n) -> Result<()> {
     ensure!(
         matches!(uri.scheme_str(), Some("http" | "https"))
             && uri.host().is_some_and(|host| !host.is_empty())
             && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
             && uri.path() == "/"
             && uri.query().is_none(),
-        "upstream must be an HTTP(S) origin without credentials, path or query"
+        i18n.text("cli.serve.error.upstream_origin")
     );
     // http::Uri accepts some invalid ports as part of the authority.
     let authority = uri.authority().unwrap().as_str();
     ensure!(
         authority == uri.host().unwrap() || uri.port_u16().is_some_and(|p| p != 0),
-        "invalid upstream port"
+        i18n.text("cli.serve.error.upstream_port")
     );
     Ok(())
 }
@@ -223,7 +227,7 @@ mod tests {
     #[test]
     fn only_http_origins_are_accepted() {
         for origin in ["http://localhost", "https://[::1]:8443/"] {
-            validate_origin(&origin.parse().unwrap()).unwrap();
+            validate_origin(&origin.parse().unwrap(), I18n::default()).unwrap();
         }
         for origin in [
             "/",
@@ -234,7 +238,7 @@ mod tests {
             "http://example.org:99999",
         ] {
             assert!(
-                validate_origin(&origin.parse().unwrap()).is_err(),
+                validate_origin(&origin.parse().unwrap(), I18n::default()).is_err(),
                 "{origin}"
             );
         }

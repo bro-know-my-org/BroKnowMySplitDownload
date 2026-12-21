@@ -73,7 +73,9 @@ async fn check_rejects_unsafe_bind_and_incomplete_tls() {
         ("tls_key='private-marker.pem'", tls),
     ] {
         let config = format!("[forward]\n{options}");
-        let out = check(forward(tmp.path(), &config), &[]).await;
+        let mut command = forward(tmp.path(), &config);
+        command.env("BKMSD_LANG", "en");
+        let out = check(command, &[]).await;
         assert_eq!(out.status.code(), Some(1), "{options}");
         assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic));
         assert!(out.stdout.is_empty());
@@ -91,7 +93,7 @@ async fn forward_binds_ephemeral_port_from_config() {
     );
     let start = async || {
         let mut child = forward(tmp.path(), config)
-            .arg("--tunnel-only")
+            .args(["--tunnel-only", "--lang", "zh-CN"])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

@@ -1,4 +1,5 @@
 use crate::{
+    i18n::I18n,
     stats::{
         collector::Task,
         delivery::Delivery,
@@ -112,39 +113,46 @@ pub async fn serve(
     options: Options,
     check: bool,
     mut stop: crate::lifecycle::Shutdown,
+    i18n: I18n,
 ) -> Result<()> {
     Engine::validate_config(&config)?;
     let listen = options.listen.unwrap_or(([127, 0, 0, 1], 8899).into());
     ensure!(
         listen.ip().is_loopback(),
-        "proxy requires a loopback address"
+        i18n.text("cli.proxy.error.loopback")
     );
     ensure!(
         options.ca_port.is_none() || options.ca_dir.is_some(),
-        "ca_port requires ca_dir"
+        i18n.text("cli.forward.error.ca_port_requires_dir")
     );
     let mut tls = if let Some(dir) = &options.ca_dir {
         ensure!(
             options.tls_origin.is_none() && options.tls_cert.is_none() && options.tls_key.is_none(),
-            "local CA and fixed TLS settings are mutually exclusive"
+            i18n.text("cli.forward.error.conflicting_tls")
         );
         let port = options.ca_port.unwrap_or(443);
         ensure!(
             port > 0 && !dir.as_os_str().is_empty(),
-            "expected a CA directory and nonzero port"
+            i18n.text("cli.forward.error.invalid_ca_settings")
         );
         ca::LocalCa::load(dir, check)
-            .await?
+            .await
+            .context(i18n.text("cli.ca.error.load"))?
             .map(|ca| Tls::Dynamic(std::sync::Arc::new(ca), port))
     } else {
         match (&options.tls_origin, options.tls_cert, options.tls_key) {
-            (Some(origin), Some(cert), Some(key)) => Some(Tls::Fixed(Endpoint::load(
-                origin.parse().context("invalid TLS origin")?,
-                cert,
-                key,
-            )?)),
+            (Some(origin), Some(cert), Some(key)) => Some(Tls::Fixed(
+                Endpoint::load(
+                    origin
+                        .parse()
+                        .context(i18n.text("cli.forward.error.invalid_tls_origin"))?,
+                    cert,
+                    key,
+                )
+                .context(i18n.text("cli.forward.error.load_tls"))?,
+            )),
             (None, None, None) => None,
-            _ => anyhow::bail!("TLS origin, certificate and key must be provided together"),
+            _ => anyhow::bail!(i18n.text("cli.forward.error.incomplete_tls")),
         }
     };
     if check {
@@ -169,29 +177,40 @@ pub async fn serve(
         TcpSocket::new_v6()?
     };
     let prompt =
-        tls.is_none() && !options.tunnel_only && !options.no_prompt && trust::needs_prompt();
+        tls.is_none() && !options.tunnel_only && !options.no_prompt && trust::needs_prompt(i18n);
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
-    socket.bind(listen)?;
+    socket
+        .bind(listen)
+        .context(i18n.text("cli.proxy.error.bind"))?;
     #[cfg(target_os = "linux")]
     if prompt {
         // Reuse TIME_WAIT addresses at bind, then reserve this port during consent.
         socket.set_reuseaddr(false)?;
     }
+    let report_setup_error = |error: &anyhow::Error| {
+        eprintln!(
+            "{}",
+            i18n.format(
+                "cli.forward.warning.setup_failed",
+                &[("error", &format_args!("{error:#}"))]
+            )
+        );
+    };
     if tls.is_none() && !options.tunnel_only {
         let setup = tokio::select! {
             _ = stop.changed() => return Ok(()),
-            setup = trust::automatic(prompt) => setup,
+            setup = trust::automatic(prompt, i18n) => setup,
         };
         match setup {
             Ok(Some(ca)) => tls = Some(Tls::Dynamic(std::sync::Arc::new(ca), 443)),
             Ok(None) => {}
-            Err(err) => eprintln!("HTTPS setup failed ({err:#}). Using CONNECT tunnels."),
+            Err(err) => report_setup_error(&err),
         }
     }
     let engine = reporter.attach(match build_engine(config.clone(), tls.as_ref()) {
         Err(err) if options.ca_dir.is_none() && matches!(tls, Some(Tls::Dynamic(..))) => {
-            eprintln!("HTTPS setup failed ({err:#}). Using CONNECT tunnels.");
+            report_setup_error(&err);
             tls = None;
             Engine::new_tunnel(config)?
         }
@@ -220,8 +239,11 @@ pub async fn serve(
                     request,
                     upgrades.clone(),
                     &reporter,
-                    connection.clone(),
-                    &delivery,
+                    ClientConnection {
+                        stats: connection.clone(),
+                        delivery: &delivery,
+                    },
+                    i18n,
                 )
             });
             let conn = http1::Builder::new()
@@ -267,15 +289,24 @@ fn valid_host(authority: &Authority) -> bool {
             && authority.port_u16().is_some_and(|p| p != 0))
 }
 
+struct ClientConnection<'a> {
+    stats: Option<std::sync::Arc<Connection>>,
+    delivery: &'a Delivery,
+}
+
 async fn handle(
     engine: &Engine,
     tls: Option<&Tls>,
     mut req: Request<Incoming>,
     stop: crate::lifecycle::Shutdown,
     reporter: &Reporter,
-    connection: Option<std::sync::Arc<Connection>>,
-    delivery: &Delivery,
+    connection: ClientConnection<'_>,
+    i18n: I18n,
 ) -> Result<Reply, Infallible> {
+    let ClientConnection {
+        stats: connection,
+        delivery,
+    } = connection;
     let mut task = reporter.task(
         Entry::Forward,
         req.uri().host(),
@@ -347,7 +378,10 @@ async fn handle(
                         && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
                     {
                         *last = Some(std::time::Instant::now());
-                        eprintln!("Local TLS certificate unavailable: {err}");
+                        eprintln!(
+                            "{}",
+                            i18n.format("cli.forward.warning.tls_certificate", &[("error", &err)])
+                        );
                     }
                     return Ok(empty(StatusCode::BAD_GATEWAY));
                 }

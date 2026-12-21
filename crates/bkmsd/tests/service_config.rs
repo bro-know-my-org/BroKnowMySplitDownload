@@ -33,7 +33,11 @@ async fn run(cmd: &mut Command) -> Output {
 }
 
 async fn check(root: &Path, args: &[&str]) -> Value {
-    let out = run(serve(root).arg("--check").args(args)).await;
+    let out = run(serve(root)
+        .env("BKMSD_LANG", "en")
+        .arg("--check")
+        .args(args))
+    .await;
     assert!(
         out.status.success(),
         "{}",
@@ -95,7 +99,11 @@ async fn check_rejects_invalid_service_settings() {
     ];
     for (options, args, diagnostic) in cases {
         fs::write(root.join("etc/service.toml"), format!("{PROXY}\n{options}")).unwrap();
-        let out = run(serve(root).arg("--check").args(args)).await;
+        let out = run(serve(root)
+            .env("BKMSD_LANG", "en")
+            .arg("--check")
+            .args(args))
+        .await;
         assert_eq!(out.status.code(), Some(1), "{options} {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(diagnostic), "{stderr}");

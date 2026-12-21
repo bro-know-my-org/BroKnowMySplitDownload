@@ -1,4 +1,5 @@
-use anyhow::Result;
+use crate::i18n::I18n;
+use anyhow::{Context, Result};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, BinaryHeap},
@@ -8,10 +9,15 @@ use std::{
     time::SystemTime,
 };
 
-pub async fn prune(dir: PathBuf, max_mib: u64, stop: crate::lifecycle::Shutdown) -> Result<()> {
+pub async fn prune(
+    dir: PathBuf,
+    max_mib: u64,
+    stop: crate::lifecycle::Shutdown,
+    i18n: I18n,
+) -> Result<()> {
     let signal = stop.clone();
     let report = tokio::task::spawn_blocking(move || {
-        evict(&dir, max_mib.saturating_mul(1 << 20), || {
+        evict(&dir, max_mib.saturating_mul(1 << 20), i18n, || {
             stop.has_changed().unwrap_or(true)
         })
     })
@@ -44,13 +50,19 @@ fn snapshot(base: &Path) -> Result<(Option<SystemTime>, u64, Vec<PathBuf>)> {
     Ok((newest, size, files))
 }
 
-fn evict(dir: &Path, limit: u64, cancelled: impl Fn() -> bool) -> Result<serde_json::Value> {
+fn evict(
+    dir: &Path,
+    limit: u64,
+    i18n: I18n,
+    cancelled: impl Fn() -> bool,
+) -> Result<serde_json::Value> {
+    let read_error = i18n.text("cli.cache_prune.error.read_directory");
     anyhow::ensure!(
-        fs::symlink_metadata(dir)?.is_dir(),
-        "expected cache directory"
+        fs::symlink_metadata(dir).context(read_error)?.is_dir(),
+        i18n.text("cli.cache_prune.error.expected_directory")
     );
     let mut groups = BTreeSet::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(dir).context(read_error)? {
         if cancelled() {
             return Ok(serde_json::Value::Null);
         }
@@ -134,9 +146,9 @@ mod tests {
         let lock = path.with_extension("lock");
         File::create(&lock)?;
         File::create(&path)?;
-        assert!(evict(dir.path(), 0, || true)?.is_null());
+        assert!(evict(dir.path(), 0, I18n::default(), || true)?.is_null());
         assert!(path.exists());
-        evict(dir.path(), 0, || false)?;
+        evict(dir.path(), 0, I18n::default(), || false)?;
         assert!(!path.exists() && lock.exists());
         Ok(())
     }
@@ -154,7 +166,10 @@ mod tests {
             .write(true)
             .open(&old)?
             .set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))?;
-        assert_eq!(evict(dir.path(), 4, || false)?["remaining_bytes"], 4);
+        assert_eq!(
+            evict(dir.path(), 4, I18n::default(), || false)?["remaining_bytes"],
+            4
+        );
         assert!(!old.exists() && new.exists());
         Ok(())
     }
@@ -175,7 +190,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&other, &partial)?;
         assert_eq!(
-            evict(dir.path(), 0, || false)?,
+            evict(dir.path(), 0, I18n::default(), || false)?,
             serde_json::json!({"freed_bytes":5,"remaining_bytes":4,"skipped_locked":1})
         );
         assert!(active.exists() && other.exists() && partial.with_extension("lock").exists());

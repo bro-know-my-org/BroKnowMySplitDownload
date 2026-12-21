@@ -61,7 +61,7 @@ def check_tls(port, cert, enabled, directory, automatic):
             check_tunnel(port, server.server_port, directory/"origin.pem")
 
 
-def start(env, *extra, terminal=True, tls=None, client_ca=None, detached=False, port=0, decline=False):
+def start(env, *extra, terminal=True, tls=None, client_ca=None, detached=False, port=0, decline=None):
     master, slave = pty.openpty()
     try:
         args = [binary, "forward", "--listen", f"127.0.0.1:{port}", *extra]
@@ -80,9 +80,9 @@ def start(env, *extra, terminal=True, tls=None, client_ca=None, detached=False, 
                     if not select.select([master], [], [], 0.1)[0]:
                         continue
                     output += os.read(master, 4096)
-                    if decline and b"Type yes to confirm" in output:
+                    if decline and decline in output:
                         os.write(master, b"no\n")
-                        decline = False
+                        decline = None
                 if tls is not None:
                     port = int(match[1])
                     check_tls(port, client_ca or env["SSL_CERT_FILE"], tls, Path(env["HOME"]), automatic)
@@ -95,7 +95,7 @@ def start(env, *extra, terminal=True, tls=None, client_ca=None, detached=False, 
 
 
 with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-    env = dict(os.environ, HOME=tmp, XDG_DATA_HOME=tmp)
+    env = dict(os.environ, HOME=tmp, XDG_DATA_HOME=tmp, BKMSD_LANG="en")
     ca = Path(tmp) / "bkmsd/ca"
     for output in (start(env, detached=True), start(env, terminal=False), start(env, "--tunnel-only"), start(env, "--no-prompt")):
         assert b"Type yes" not in output and b"setup failed" not in output, output
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             previous.accept()[0].close()
             assert peer.recv(1) == b""
         reuse_port = previous.getsockname()[1]
-    first = start(env, port=reuse_port, decline=True)
+    first = start(env, port=reuse_port, decline=b"Type yes to confirm")
     if b"unsupported trust store" in first:
         stores = [
             ("/usr/local/share/ca-certificates", "/usr/sbin/update-ca-certificates"),
@@ -121,6 +121,13 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         assert b"Type yes" in first and b"Cancelled" in first, first
         state = ca / "trust-state"
         assert state.read_text() == "off"
+        with tempfile.TemporaryDirectory(dir=tmp) as zh_data:
+            zh_env = dict(env, BKMSD_LANG="zh-CN", XDG_DATA_HOME=zh_data)
+            prompt = "请输入 yes 确认".encode()
+            zh = start(zh_env, decline=prompt)
+            for message in (prompt, "默认 no".encode(), "包括凭据".encode(), "已取消。".encode()):
+                assert message in zh, zh
+            assert (Path(zh_data) / "bkmsd/ca/trust-state").read_text() == "off"
         output = start(env)
         assert b"Type yes" not in output and b"setup failed" not in output, output
         cert = ca / "ca.pem"

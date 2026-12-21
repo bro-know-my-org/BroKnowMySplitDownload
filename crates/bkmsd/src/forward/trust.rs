@@ -1,4 +1,5 @@
 use super::ca::{LocalCa, entry_exists};
+use crate::i18n::I18n;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,6 +16,10 @@ pub enum Action {
 }
 
 pub(crate) fn directory() -> Result<PathBuf> {
+    localized_directory(I18n::default())
+}
+
+fn localized_directory(i18n: I18n) -> Result<PathBuf> {
     let base = match env::consts::OS {
         "windows" => env::var_os("LOCALAPPDATA").map(PathBuf::from),
         "macos" => env::home_dir().map(|p| p.join("Library/Application Support")),
@@ -25,7 +30,7 @@ pub(crate) fn directory() -> Result<PathBuf> {
     };
     Ok(base
         .filter(|p| p.is_absolute())
-        .context("missing user data directory")?
+        .context(i18n.text("cli.ca.error.user_data_dir"))?
         .join("bkmsd/ca"))
 }
 
@@ -55,43 +60,49 @@ fn fingerprint(cert: &CertificateDer<'_>) -> String {
     format!("{:x}", Sha256::digest(cert.as_ref()))
 }
 
-fn read_state(path: &Path) -> Result<Option<String>> {
+fn read_state(path: &Path, i18n: I18n) -> Result<Option<String>> {
     if !entry_exists(path)? {
         return Ok(None);
     }
     ensure!(
         path.symlink_metadata()?.is_file(),
-        "expected regular trust state"
+        i18n.text("cli.ca.error.state_not_file")
     );
     Ok(Some(fs::read_to_string(path)?))
 }
 
-fn read_cert(path: &Path) -> Result<CertificateDer<'static>> {
+fn read_cert(path: &Path, i18n: I18n) -> Result<CertificateDer<'static>> {
     ensure!(
         path.symlink_metadata()?.is_file(),
-        "expected regular CA certificate"
+        i18n.text("cli.ca.error.cert_not_file")
     );
     Ok(CertificateDer::from_pem_file(path)?)
 }
 
 pub(crate) fn trusted(cert: &CertificateDer<'_>) -> Result<bool> {
+    localized_trusted(cert, I18n::default())
+}
+
+fn localized_trusted(cert: &CertificateDer<'_>, i18n: I18n) -> Result<bool> {
     let roots = rustls_native_certs::load_native_certs();
     let found = roots.certs.contains(cert);
     ensure!(
         found || roots.errors.is_empty(),
-        "cannot read native CA bundle: {:?}",
-        roots.errors
+        i18n.format(
+            "cli.ca.error.read_native_bundle",
+            &[("errors", &format_args!("{:?}", roots.errors))]
+        )
     );
     Ok(found)
 }
 
-fn lock_state(dir: &Path, exclusive: bool) -> Result<fs::File> {
+fn lock_state(dir: &Path, exclusive: bool, i18n: I18n) -> Result<fs::File> {
     let path = dir.join("trust.lock");
     let exists = entry_exists(&path)?;
     if exists {
         ensure!(
             path.symlink_metadata()?.is_file(),
-            "expected regular trust lock"
+            i18n.text("cli.ca.error.lock_not_file")
         );
     }
     let lock = fs::File::options()
@@ -109,59 +120,63 @@ fn lock_state(dir: &Path, exclusive: bool) -> Result<fs::File> {
     } else {
         lock.try_lock_shared()
     }
-    .context("another CA operation is running")?;
+    .context(i18n.text("cli.ca.error.locked"))?;
     Ok(lock)
 }
 
-pub(super) fn needs_prompt() -> bool {
+pub(super) fn needs_prompt(i18n: I18n) -> bool {
     interactive()
-        && directory().is_ok_and(|dir| matches!(read_state(&dir.join("trust-state")), Ok(None)))
+        && localized_directory(i18n)
+            .is_ok_and(|dir| matches!(read_state(&dir.join("trust-state"), i18n), Ok(None)))
 }
 
-pub(super) async fn automatic(prompt: bool) -> Result<Option<LocalCa>> {
-    let dir = directory()?;
+pub(super) async fn automatic(prompt: bool, i18n: I18n) -> Result<Option<LocalCa>> {
+    let dir = localized_directory(i18n)?;
     let state = dir.join("trust-state");
-    if let Some(saved) = read_state(&state)? {
+    if let Some(saved) = read_state(&state, i18n)? {
         ensure!(
             !saved.starts_with("pending-"),
-            "pending CA change; retry bkmsd ca install or bkmsd ca remove"
+            i18n.text("cli.ca.error.pending_startup")
         );
         if saved == "off" {
             return Ok(None);
         }
         let ca = LocalCa::load(&dir, true)
-            .await?
-            .context("saved CA missing")?;
-        let _lock = lock_state(&dir, false)?;
+            .await
+            .context(i18n.text("cli.ca.error.load"))?
+            .context(i18n.text("cli.ca.error.saved_missing"))?;
+        let _lock = lock_state(&dir, false, i18n)?;
         ensure!(
-            read_state(&state)?.as_ref() == Some(&saved),
-            "trust state changed during startup"
+            read_state(&state, i18n)?.as_ref() == Some(&saved),
+            i18n.text("cli.ca.error.state_changed_startup")
         );
         let cert = CertificateDer::from(ca.der());
         ensure!(
-            saved == fingerprint(&cert) && trusted(&cert)?,
-            "saved CA changed or no longer trusted"
+            saved == fingerprint(&cert) && localized_trusted(&cert, i18n)?,
+            i18n.text("cli.ca.error.saved_untrusted")
         );
         return Ok(Some(ca));
     }
     if !prompt || !interactive() {
         return Ok(None);
     }
-    configure(&dir, true).await
+    configure(&dir, true, i18n).await
 }
 
-pub async fn manage(action: Action) -> Result<()> {
-    ensure!(
-        interactive(),
-        "CA management requires an interactive terminal"
-    );
-    configure(&directory()?, matches!(action, Action::Install)).await?;
+pub async fn manage(action: Action, i18n: I18n) -> Result<()> {
+    ensure!(interactive(), i18n.text("cli.ca.error.requires_terminal"));
+    configure(
+        &localized_directory(i18n)?,
+        matches!(action, Action::Install),
+        i18n,
+    )
+    .await?;
     Ok(())
 }
 
-async fn configure(dir: &Path, install: bool) -> Result<Option<LocalCa>> {
+async fn configure(dir: &Path, install: bool, i18n: I18n) -> Result<Option<LocalCa>> {
     let state = dir.join("trust-state");
-    let saved = read_state(&state)?.unwrap_or_default();
+    let saved = read_state(&state, i18n)?.unwrap_or_default();
     let recorded = saved
         .strip_prefix("pending-install:")
         .or_else(|| saved.strip_prefix("pending-remove:"))
@@ -169,50 +184,63 @@ async fn configure(dir: &Path, install: bool) -> Result<Option<LocalCa>> {
     let managed = !recorded.is_empty() && recorded != "off";
     ensure!(
         install || managed,
-        "no recorded BKMSD installation to remove"
+        i18n.text("cli.ca.error.no_installation")
     );
     let path = dir.join("ca.pem");
     if managed {
-        let original = read_cert(&path)
-            .with_context(|| format!("restore CA {recorded} before changing trust"))?;
+        let original = read_cert(&path, i18n).with_context(|| {
+            i18n.format("cli.ca.error.restore_certificate", &[("id", &recorded)])
+        })?;
         ensure!(
             fingerprint(&original) == recorded,
-            "CA changed; restore CA {recorded} before changing trust"
+            i18n.format(
+                "cli.ca.error.recorded_certificate_changed",
+                &[("id", &recorded)]
+            )
         );
     }
     let ca = if install {
-        LocalCa::load(dir, false).await?
+        LocalCa::load(dir, false)
+            .await
+            .context(i18n.text("cli.ca.error.load"))?
     } else {
         None
     };
     let cert = match &ca {
         Some(ca) => CertificateDer::from(ca.der()),
-        None => read_cert(&path)?,
+        None => read_cert(&path, i18n)?,
     };
     let id = fingerprint(&cert);
-    ensure!(!managed || id == recorded, "CA changed during setup");
+    ensure!(
+        !managed || id == recorded,
+        i18n.text("cli.ca.error.certificate_changed_setup")
+    );
     let scope = if cfg!(target_os = "linux") {
-        "system-wide (administrator access)"
+        i18n.text("cli.ca.scope.system")
     } else {
-        "current user"
+        i18n.text("cli.ca.scope.user")
     };
     #[cfg(target_os = "linux")]
     if linux_store().is_none() {
-        anyhow::bail!(
-            "unsupported trust store; manage {} manually and use forward --ca-dir {}",
-            path.display(),
-            dir.display()
-        );
+        anyhow::bail!(i18n.format(
+            "cli.ca.error.unsupported_store_manual",
+            &[("path", &path.display()), ("directory", &dir.display())],
+        ));
     }
-    eprintln!("BKMSD CA {}\nSHA-256 {id}", path.display());
-    if install {
-        eprintln!(
-            "Trust this root {scope}? It can sign for any site. BKMSD can read HTTPS traffic sent through this proxy, including credentials."
-        );
+    eprintln!(
+        "{}",
+        i18n.format(
+            "cli.ca.confirm.identity",
+            &[("path", &path.display()), ("id", &id)]
+        )
+    );
+    let confirm = if install {
+        "cli.ca.confirm.install"
     } else {
-        eprintln!("Remove BKMSD root trust ({scope}) and disable automatic HTTPS processing?");
-    }
-    eprint!("Type yes to confirm [default no] ");
+        "cli.ca.confirm.remove"
+    };
+    eprintln!("{}", i18n.format(confirm, &[("scope", &scope)]));
+    eprint!("{}", i18n.text("cli.ca.confirm.answer"));
     io::stderr().flush()?;
     // A blocked terminal read must not prevent Ctrl+C or runtime shutdown.
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -222,21 +250,24 @@ async fn configure(dir: &Path, install: bool) -> Result<Option<LocalCa>> {
         let _ = send.send(result);
     })?;
     let answer = receive.await??;
-    ensure!(!answer.is_empty(), "confirmation interrupted");
-    let _lock = lock_state(dir, true)?;
     ensure!(
-        read_state(&state)?.unwrap_or_default() == saved,
-        "trust state changed; retry"
+        !answer.is_empty(),
+        i18n.text("cli.ca.error.confirmation_interrupted")
+    );
+    let _lock = lock_state(dir, true, i18n)?;
+    ensure!(
+        read_state(&state, i18n)?.unwrap_or_default() == saved,
+        i18n.text("cli.ca.error.state_changed_confirmation")
     );
     ensure!(
-        fingerprint(&read_cert(&path)?) == id,
-        "CA changed during confirmation"
+        fingerprint(&read_cert(&path, i18n)?) == id,
+        i18n.text("cli.ca.error.certificate_changed_confirmation")
     );
     if !answer.trim().eq_ignore_ascii_case("yes") {
         if install && saved.is_empty() {
             remember(dir, "off")?;
         }
-        eprintln!("Cancelled.");
+        eprintln!("{}", i18n.text("cli.ca.cancelled"));
         return Ok(None);
     }
     // Pass only the single public certificate displayed above to system tools.
@@ -247,7 +278,7 @@ async fn configure(dir: &Path, install: bool) -> Result<Option<LocalCa>> {
     let public = public.into_temp_path();
     ensure!(
         env::var_os("SSL_CERT_FILE").is_none() && env::var_os("SSL_CERT_DIR").is_none(),
-        "unset SSL_CERT_FILE and SSL_CERT_DIR to verify the system trust store"
+        i18n.text("cli.ca.error.cert_env")
     );
     #[cfg(target_os = "linux")]
     {
@@ -257,25 +288,32 @@ async fn configure(dir: &Path, install: bool) -> Result<Option<LocalCa>> {
             "/usr/bin/install",
             "/usr/bin/mv",
             "/usr/bin/rm",
-            linux_store().context("unsupported trust store")?.1,
+            linux_store()
+                .context(i18n.text("cli.ca.error.unsupported_store"))?
+                .1,
         ] {
-            let meta = fs::metadata(program).with_context(|| format!("missing {program}"))?;
+            let meta = fs::metadata(program).with_context(|| {
+                i18n.format("cli.ca.error.program_missing", &[("program", &program)])
+            })?;
             ensure!(
                 meta.is_file() && meta.permissions().mode() & 0o111 != 0,
-                "cannot execute {program}"
+                i18n.format(
+                    "cli.ca.error.program_not_executable",
+                    &[("program", &program)]
+                )
             );
         }
     }
     let action = if install { "install" } else { "remove" };
     remember(dir, &format!("pending-{action}:{id}"))?;
     #[cfg(target_os = "linux")]
-    linux_change(&public, &id, install)
+    linux_change(&public, &id, install, i18n)
         .await
-        .context("pending CA change; retry install or remove")?;
+        .context(i18n.text("cli.ca.error.pending_change"))?;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    super::desktop::change(&public, install)
+    super::desktop::change(&public, install, i18n)
         .await
-        .context("pending CA change; retry install or remove")?;
+        .context(i18n.text("cli.ca.error.pending_change"))?;
     let roots = rustls_native_certs::load_native_certs();
     let complete = roots.errors.is_empty() && !roots.certs.is_empty();
     #[cfg(target_os = "linux")]
@@ -296,11 +334,13 @@ async fn configure(dir: &Path, install: bool) -> Result<Option<LocalCa>> {
     };
     ensure!(
         roots.certs.contains(&cert) == install && (install || complete),
-        "pending CA change; cannot verify system trust, inspect the certificate store before retrying. Native load errors: {:?}",
-        roots.errors
+        i18n.format(
+            "cli.ca.error.verify_store",
+            &[("errors", &format_args!("{:?}", roots.errors))]
+        )
     );
     remember(dir, if install { &id } else { "off" })?;
-    eprintln!("BKMSD CA trust change verified.");
+    eprintln!("{}", i18n.text("cli.ca.verified"));
     Ok(ca)
 }
 
@@ -325,41 +365,54 @@ fn linux_store() -> Option<(&'static str, &'static str)> {
 }
 
 #[cfg(target_os = "linux")]
-async fn linux_change(public: &Path, id: &str, install: bool) -> Result<()> {
+async fn linux_change(public: &Path, id: &str, install: bool, i18n: I18n) -> Result<()> {
     use tokio::process::Command;
-    let (anchors, refresh) = linux_store().context("unsupported Linux trust store")?;
+    let (anchors, refresh) =
+        linux_store().context(i18n.text("cli.ca.error.unsupported_linux_store"))?;
     let target = Path::new(anchors).join(format!("bkmsd-{id}.crt"));
-    async fn run(cmd: &mut Command) -> Result<()> {
+    async fn run(cmd: &mut Command, i18n: I18n) -> Result<()> {
         ensure!(
             cmd.kill_on_drop(true).status().await?.success(),
-            "system trust command failed"
+            i18n.text("cli.ca.error.trust_command")
         );
         Ok(())
     }
     let exists = entry_exists(&target)?;
     if exists {
         ensure!(
-            fingerprint(&read_cert(&target)?) == id,
-            "installed CA changed"
+            fingerprint(&read_cert(&target, i18n)?) == id,
+            i18n.text("cli.ca.error.installed_certificate_changed")
         );
     }
     if install && !exists {
         let staged = Path::new(anchors).join(format!(".bkmsd-{id}.tmp"));
-        run(Command::new("/usr/bin/sudo")
-            .args(["/usr/bin/install", "-m", "0644", "--", "/dev/stdin"])
-            .arg(&staged)
-            .stdin(fs::File::open(public)?))
+        run(
+            Command::new("/usr/bin/sudo")
+                .args(["/usr/bin/install", "-m", "0644", "--", "/dev/stdin"])
+                .arg(&staged)
+                .stdin(fs::File::open(public)?),
+            i18n,
+        )
         .await?;
-        ensure!(fingerprint(&read_cert(&staged)?) == id, "staged CA changed");
-        run(Command::new("/usr/bin/sudo")
-            .args(["/usr/bin/mv", "-T", "--"])
-            .arg(staged)
-            .arg(&target))
+        ensure!(
+            fingerprint(&read_cert(&staged, i18n)?) == id,
+            i18n.text("cli.ca.error.staged_certificate_changed")
+        );
+        run(
+            Command::new("/usr/bin/sudo")
+                .args(["/usr/bin/mv", "-T", "--"])
+                .arg(staged)
+                .arg(&target),
+            i18n,
+        )
         .await?;
     } else if !install && exists {
-        run(Command::new("/usr/bin/sudo")
-            .args(["/usr/bin/rm", "--"])
-            .arg(&target))
+        run(
+            Command::new("/usr/bin/sudo")
+                .args(["/usr/bin/rm", "--"])
+                .arg(&target),
+            i18n,
+        )
         .await?;
     }
     let mut update = Command::new("/usr/bin/sudo");
@@ -367,7 +420,7 @@ async fn linux_change(public: &Path, id: &str, install: bool) -> Result<()> {
     if !install && refresh.ends_with("/update-ca-certificates") {
         update.arg("--fresh");
     }
-    run(&mut update).await
+    run(&mut update, i18n).await
 }
 
 #[cfg(test)]
@@ -385,7 +438,7 @@ mod tests {
         LocalCa::open(&dir, false).unwrap();
         remember(&dir, &id).unwrap();
         for install in [false, true] {
-            assert!(configure(&dir, install).await.is_err());
+            assert!(configure(&dir, install, I18n::default()).await.is_err());
             assert_eq!(fs::read_to_string(dir.join("trust-state")).unwrap(), id);
         }
     }

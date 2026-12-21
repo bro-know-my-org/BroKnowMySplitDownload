@@ -419,11 +419,13 @@ async fn main() -> Result<()> {
     }
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let pruning = matches!(cli.command, Command::CachePrune { .. });
-    let serving = matches!(
-        cli.command,
-        Command::Serve { check: false, .. } | Command::Forward { check: false, .. }
-    );
+    let shutdown_mode = match cli.command {
+        Command::Serve { check: false, .. } | Command::Forward { check: false, .. } => {
+            ShutdownMode::Drain
+        }
+        Command::CachePrune { .. } => ShutdownMode::FinishPrune,
+        _ => ShutdownMode::Immediate,
+    };
     let termination = async {
         #[cfg(unix)]
         terminate.recv().await;
@@ -438,7 +440,7 @@ async fn main() -> Result<()> {
     }
     .unwrap_or_default();
     if seconds != 0 && settings.stats.mode == stats::model::Mode::Off {
-        bail!("--stats-secs requires stats.mode basic or detailed");
+        bail!("{}", i18n.text("cli.config.stats_mode"));
     }
     let entry = match &cli.command {
         Command::Forward { check: false, .. } => Some(stats::model::Entry::Forward),
@@ -446,7 +448,7 @@ async fn main() -> Result<()> {
         Command::Download { .. } => Some(stats::model::Entry::Download),
         _ => None,
     };
-    let reporter = telemetry::Reporter::new(seconds > 0, settings.stats, entry);
+    let reporter = telemetry::Reporter::new(seconds > 0, settings.stats, entry, i18n);
     let runtime = stats::runtime::Runtime::start(reporter.2.clone());
     let task = execute(
         cli.command,
@@ -455,6 +457,7 @@ async fn main() -> Result<()> {
         reporting,
         stop,
         &reporter,
+        i18n,
     );
     let result = run_command(
         task,
@@ -462,12 +465,19 @@ async fn main() -> Result<()> {
         shutdown,
         &reporter,
         seconds,
-        serving,
-        pruning,
+        shutdown_mode,
+        i18n,
     )
     .await;
     runtime.finish().await;
     result
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ShutdownMode {
+    Immediate,
+    FinishPrune,
+    Drain,
 }
 
 async fn run_command(
@@ -476,25 +486,25 @@ async fn run_command(
     shutdown: tokio::sync::watch::Sender<()>,
     reporter: &telemetry::Reporter,
     seconds: u32,
-    serving: bool,
-    pruning: bool,
+    mode: ShutdownMode,
+    i18n: I18n,
 ) -> Result<()> {
     tokio::pin!(task);
     let reason = tokio::select! {
         _ = reporter.periodic(seconds) => unreachable!(),
-        _ = termination => "terminated",
+        _ = termination => "cli.shutdown.terminated",
         result = &mut task => return result,
         signal = tokio::signal::ctrl_c() => {
             signal?;
-            "interrupted"
+            "cli.shutdown.interrupted"
         }
     };
-    if !serving {
-        if pruning {
+    if mode != ShutdownMode::Drain {
+        if mode == ShutdownMode::FinishPrune {
             shutdown.send_replace(());
             task.await?;
         }
-        bail!("{reason}");
+        bail!("{}", i18n.text(reason));
     }
     shutdown.send_replace(());
     let drain = async {
@@ -522,13 +532,16 @@ async fn execute(
     reporting: download::Reporting,
     stop: lifecycle::Shutdown,
     reporter: &telemetry::Reporter,
+    i18n: I18n,
 ) -> Result<()> {
     match command {
         Command::Stats(_) | Command::Status { .. } | Command::Tui { .. } | Command::Doctor(_) => {
             unreachable!()
         }
-        Command::Ca { action } => forward::trust::manage(action).await,
-        Command::CachePrune { cache_dir, max_mib } => prune::prune(cache_dir, max_mib, stop).await,
+        Command::Ca { action } => forward::trust::manage(action, i18n).await,
+        Command::CachePrune { cache_dir, max_mib } => {
+            prune::prune(cache_dir, max_mib, stop, i18n).await
+        }
         Command::Download {
             url,
             output,
@@ -548,18 +561,22 @@ async fn execute(
                 },
                 reporting,
                 reporter,
+                i18n,
             )
             .await
         }
         Command::Bench { url, concurrency } => {
             eprintln!(
-                "Warning: {} full downloads, plus probe and retry traffic.",
-                concurrency.len()
+                "{}",
+                i18n.format(
+                    "cli.bench.traffic_warning",
+                    &[("count", &concurrency.len())]
+                )
             );
-            download::bench(config, url, concurrency, reporting).await
+            download::bench(config, url, concurrency, reporting, i18n).await
         }
         Command::Forward { options, check, .. } => {
-            forward::serve(reporter, config, options, check, stop).await
+            forward::serve(reporter, config, options, check, stop, i18n).await
         }
         Command::Serve {
             listen,
@@ -568,7 +585,7 @@ async fn execute(
             storage,
             ..
         } => {
-            let storage = storage.resolve(&proxy, &config)?;
+            let storage = storage.resolve(&proxy, &config, i18n)?;
             let listen = listen
                 .or(proxy.listen)
                 .unwrap_or(([127, 0, 0, 1], 8080).into());
@@ -576,11 +593,11 @@ async fn execute(
                 Some(uri) => uri,
                 None => proxy
                     .upstream
-                    .context("set --upstream or proxy.upstream")?
+                    .context(i18n.text("cli.serve.upstream_required"))?
                     .parse()
-                    .context("invalid proxy.upstream")?,
+                    .context(i18n.text("cli.serve.upstream_invalid"))?,
             };
-            proxy::validate(listen, &upstream)?;
+            proxy::validate(listen, &upstream, i18n)?;
             let engine = Engine::new(config)?;
             if check {
                 println!(
@@ -597,9 +614,9 @@ async fn execute(
                 (engine, None)
             } else {
                 let stats = reporter.clone();
-                tokio::task::spawn_blocking(move || storage.open(engine, &stats)).await??
+                tokio::task::spawn_blocking(move || storage.open(engine, &stats, i18n)).await??
             };
-            proxy::serve(reporter, engine, listen, upstream, pool, stop).await
+            proxy::serve(reporter, engine, listen, upstream, pool, stop, i18n).await
         }
     }
 }

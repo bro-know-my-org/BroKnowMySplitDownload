@@ -1,4 +1,5 @@
 //! Shared counters and the compatibility stderr reporter.
+use crate::i18n::I18n;
 pub use crate::stats::counters::Counters;
 use crate::stats::{
     collector::{Collector, Task},
@@ -17,6 +18,7 @@ pub struct Reporter(
     pub Option<Arc<Counters>>,
     Option<Writer>,
     pub Option<Arc<Collector>>,
+    I18n,
 );
 
 type Writer = std::sync::mpsc::SyncSender<(String, tokio::sync::oneshot::Sender<()>)>;
@@ -34,7 +36,7 @@ fn writer() -> std::io::Result<Writer> {
 }
 
 impl Reporter {
-    pub fn new(legacy: bool, settings: Settings, entry: Option<Entry>) -> Self {
+    pub fn new(legacy: bool, settings: Settings, entry: Option<Entry>, i18n: I18n) -> Self {
         let collect = settings.mode != Mode::Off;
         let collector = entry
             .filter(|entry| collect || *entry != Entry::Download)
@@ -43,7 +45,7 @@ impl Reporter {
             match writer() {
                 Ok(writer) => Some(writer),
                 Err(_) => {
-                    eprintln!("Statistics stderr writer could not start");
+                    eprintln!("{}", i18n.text("cli.service.stats_writer"));
                     None
                 }
             }
@@ -57,6 +59,7 @@ impl Reporter {
                 .map(|stats| stats.counts.clone()),
             writer,
             collector,
+            i18n,
         )
     }
 
@@ -128,7 +131,7 @@ impl Reporter {
             record["phase"] = phase.into();
             record.to_string()
         } else if phase == "timeout" {
-            "Shutdown deadline reached, closing remaining connections".into()
+            self.3.text("cli.service.shutdown_deadline").into()
         } else {
             return;
         };

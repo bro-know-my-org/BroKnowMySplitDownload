@@ -102,7 +102,8 @@ async fn forward_accelerates_absolute_http_and_tunnels_early_bytes() {
 #[tokio::test]
 async fn forward_rejects_wildcard_bind() {
     let mut cmd = cli();
-    cmd.args(["forward", "--tunnel-only", "--listen", "0.0.0.0:0"]);
+    cmd.env("BKMSD_LANG", "en")
+        .args(["forward", "--tunnel-only", "--listen", "0.0.0.0:0"]);
     let result = timeout(LIMIT, cmd.output()).await.unwrap().unwrap();
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());

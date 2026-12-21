@@ -1,5 +1,6 @@
 use crate::resume::Checkpoint;
 use crate::{
+    i18n::I18n,
     stats::{
         collector::Task,
         model::{Entry, ErrorKind, Method},
@@ -27,28 +28,31 @@ use url::Url;
 
 const MAX_REDIRECTS: usize = 10;
 
-fn validate_url(mut url: Url) -> Result<Url> {
+fn validate_url(mut url: Url, i18n: I18n) -> Result<Url> {
     ensure!(
         matches!(url.scheme(), "http" | "https") && url.has_host(),
-        "expected HTTP(S) URL"
+        i18n.text("cli.download.error.url_scheme")
     );
     ensure!(
         url.username().is_empty() && url.password().is_none(),
-        "URL credentials are unsupported"
+        i18n.text("cli.download.error.url_credentials")
     );
     url.set_fragment(None);
     Ok(url)
 }
 
-fn redirect(base: &Url, headers: &HeaderMap, count: usize) -> Result<Url> {
-    ensure!(count < MAX_REDIRECTS, "too many redirects");
+fn redirect(base: &Url, headers: &HeaderMap, count: usize, i18n: I18n) -> Result<Url> {
+    ensure!(
+        count < MAX_REDIRECTS,
+        i18n.text("cli.download.error.redirect_limit")
+    );
     let location = headers
         .get(header::LOCATION)
-        .context("redirect missing Location")?;
-    let next = validate_url(base.join(location.to_str()?)?)?;
+        .context(i18n.text("cli.download.error.redirect_location"))?;
+    let next = validate_url(base.join(location.to_str()?)?, i18n)?;
     ensure!(
         base.scheme() != "https" || next.scheme() == "https",
-        "refusing HTTPS downgrade"
+        i18n.text("cli.download.error.redirect_downgrade")
     );
     Ok(next)
 }
@@ -57,6 +61,13 @@ fn redirect(base: &Url, headers: &HeaderMap, count: usize) -> Result<Url> {
 pub struct Reporting {
     pub progress_secs: u64,
     pub timeout_secs: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TransferContext<'a> {
+    reporting: Reporting,
+    task: &'a Task,
+    i18n: I18n,
 }
 
 struct Monitor<'a> {
@@ -108,6 +119,7 @@ async fn fetch(
     monitor: &Monitor<'_>,
     checkpoint: Option<&Checkpoint>,
     task: &Task,
+    i18n: I18n,
 ) -> Result<(Url, Response<Body>)> {
     for count in 0..=MAX_REDIRECTS {
         let mut headers = HeaderMap::new();
@@ -138,7 +150,7 @@ async fn fetch(
         }
         match response.status().as_u16() {
             301 | 302 | 303 | 307 | 308 => {
-                url = redirect(&url, response.headers(), count).context(ErrorKind::Http)?
+                url = redirect(&url, response.headers(), count, i18n).context(ErrorKind::Http)?
             }
             _ => {
                 let accepted = response.status() == StatusCode::OK
@@ -149,11 +161,11 @@ async fn fetch(
                             .get::<Stats>()
                             .is_some_and(|s| s.decision == "parallel"));
                 if !accepted {
-                    return Err(
-                        anyhow::anyhow!("expected HTTP 200, got {}", response.status()).context(
-                            ErrorKind::response(response.status()).unwrap_or(ErrorKind::Http),
-                        ),
-                    );
+                    let status = response.status();
+                    return Err(anyhow::anyhow!(
+                        i18n.format("cli.download.error.http_status", &[("status", &status)],)
+                    )
+                    .context(ErrorKind::response(status).unwrap_or(ErrorKind::Http)));
                 }
                 return Ok((url, response));
             }
@@ -183,10 +195,14 @@ async fn transfer(
     url: Url,
     writer: impl AsyncWrite + Unpin,
     checkpoint: Option<Checkpoint>,
-    reporting: Reporting,
-    task: &Task,
+    context: TransferContext<'_>,
     finish: impl AsyncFnOnce(&str, u64) -> Result<()>,
 ) -> Result<Value> {
+    let TransferContext {
+        reporting,
+        task,
+        i18n,
+    } = context;
     let mut monitor = Monitor {
         config: engine.config(),
         start: Instant::now(),
@@ -195,7 +211,7 @@ async fn transfer(
         active: true,
     };
     let result = {
-        let task = stream(engine, url, writer, checkpoint, &monitor, task);
+        let task = stream(engine, url, writer, checkpoint, &monitor, task, i18n);
         let deadline = tokio::time::sleep(Duration::from_secs(reporting.timeout_secs));
         tokio::pin!(task, deadline);
         loop {
@@ -211,7 +227,7 @@ async fn transfer(
     let Some(result) = result else {
         monitor.active = false;
         monitor.emit("timeout");
-        return Err(TransferTimeout.into());
+        return Err(TransferTimeout(i18n).into());
     };
     let result = async {
         let transfer = result?;
@@ -224,11 +240,11 @@ async fn transfer(
 }
 
 #[derive(Debug)]
-pub(crate) struct TransferTimeout;
+pub(crate) struct TransferTimeout(I18n);
 
 impl std::fmt::Display for TransferTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("transfer timed out")
+        f.write_str(self.0.text("cli.download.error.timeout"))
     }
 }
 
@@ -241,9 +257,10 @@ async fn stream(
     mut checkpoint: Option<Checkpoint>,
     monitor: &Monitor<'_>,
     task: &Task,
+    i18n: I18n,
 ) -> Result<Transfer> {
     let start = monitor.start;
-    let (url, response) = fetch(engine, url, monitor, checkpoint.as_ref(), task).await?;
+    let (url, response) = fetch(engine, url, monitor, checkpoint.as_ref(), task, i18n).await?;
     let (resumed, mut hasher) = match checkpoint.take() {
         Some(state) => {
             let (state, bytes, hash) = state.begin(&url, &response).await?;
@@ -256,7 +273,11 @@ async fn stream(
     let length = response
         .headers()
         .get(header::CONTENT_LENGTH)
-        .map(|v| v.to_str()?.parse::<u64>().context("invalid Content-Length"))
+        .map(|v| {
+            v.to_str()?
+                .parse::<u64>()
+                .context(i18n.text("cli.download.error.content_length"))
+        })
         .transpose()?;
     task.size(
         length.and_then(|length| length.checked_add(resumed)),
@@ -284,7 +305,7 @@ async fn stream(
         bytes += chunk;
         ensure!(
             length.is_none_or(|len| bytes <= len),
-            "body exceeds Content-Length"
+            i18n.text("cli.download.error.body_too_long")
         );
         hasher.update(&data);
         if let Some(state) = checkpoint.take() {
@@ -295,7 +316,10 @@ async fn stream(
         }
         monitor.bytes.store(bytes, Relaxed);
     }
-    ensure!(length.is_none_or(|len| bytes == len), "incomplete body");
+    ensure!(
+        length.is_none_or(|len| bytes == len),
+        i18n.text("cli.download.error.body_incomplete")
+    );
     writer.flush().await?;
     let elapsed = start.elapsed().as_secs_f64();
     let digest = format!("{:x}", hasher.finalize());
@@ -327,13 +351,20 @@ fn default_output(url: &Url) -> PathBuf {
         .into()
 }
 
-fn publish(temp: TempPath, output: &Path, expected: Option<&str>, digest: &str) -> Result<()> {
+fn publish(
+    temp: TempPath,
+    output: &Path,
+    expected: Option<&str>,
+    digest: &str,
+    i18n: I18n,
+) -> Result<()> {
     ensure!(
         expected.is_none_or(|hash| hash.eq_ignore_ascii_case(digest)),
-        "SHA-256 mismatch, got {digest}"
+        i18n.format("cli.download.error.sha256_mismatch", &[("digest", &digest)])
     );
-    temp.persist_noclobber(output)
-        .with_context(|| format!("cannot publish {}", output.display()))?;
+    temp.persist_noclobber(output).with_context(|| {
+        i18n.format("cli.download.error.publish", &[("path", &output.display())])
+    })?;
     Ok(())
 }
 
@@ -350,10 +381,11 @@ pub async fn download(
     options: Options,
     reporting: Reporting,
     reporter: &Reporter,
+    i18n: I18n,
 ) -> Result<()> {
     let url = match Url::parse(&options.url)
-        .context("invalid download URL")
-        .and_then(validate_url)
+        .context(i18n.text("cli.download.error.invalid_url"))
+        .and_then(|url| validate_url(url, i18n))
     {
         Ok(url) => url,
         Err(error) => {
@@ -373,7 +405,12 @@ pub async fn download(
         output.file_name().and_then(|name| name.to_str()),
         true,
     );
-    let result = save(engine, options, url, output, reporting, reporter, &task).await;
+    let context = TransferContext {
+        reporting,
+        task: &task,
+        i18n,
+    };
+    let result = save(engine, options, url, output, reporter, context).await;
     task.finish(result.as_ref().err().map(|error| {
         if error.is::<TransferTimeout>() {
             ErrorKind::Timeout
@@ -389,10 +426,10 @@ async fn save(
     options: Options,
     url: Url,
     output: PathBuf,
-    reporting: Reporting,
     reporter: &Reporter,
-    task: &Task,
+    context: TransferContext<'_>,
 ) -> Result<()> {
+    let TransferContext { task, i18n, .. } = context;
     let Options {
         sha256,
         cache_dir,
@@ -402,15 +439,22 @@ async fn save(
     if let Some(hash) = &sha256 {
         ensure!(
             hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            anyhow::anyhow!("expected 64 hexadecimal SHA-256 digits")
+            anyhow::anyhow!(i18n.text("cli.download.error.sha256_format"))
                 .context(ErrorKind::InvalidRequest)
         );
     }
-    ensure!(!output.try_exists()?, "output already exists");
+    ensure!(
+        !output.try_exists()?,
+        i18n.text("cli.download.error.output_exists")
+    );
     let cache = if let Some(dir) = cache_dir {
         let start = Instant::now();
-        let digest = sha256.as_deref().context("cache requires --sha256")?;
-        let entry = crate::cache::acquire(&dir, digest).await?;
+        let digest = sha256
+            .as_deref()
+            .context(i18n.text("cli.download.error.cache_sha256"))?;
+        let entry = crate::cache::acquire(&dir, digest)
+            .await
+            .context(i18n.text("cli.download.error.cache_open"))?;
         if let Some(bytes) = entry.restore(&output).await? {
             task.set_method(Method::Cache);
             task.size(Some(bytes), 0);
@@ -434,16 +478,16 @@ async fn save(
                 url,
                 tokio::io::sink(),
                 Some(checkpoint),
-                reporting,
-                task,
+                context,
                 async |actual, bytes| {
-                    crate::resume::finish(&entry, digest, actual)?;
+                    crate::resume::finish(&entry, digest, actual)
+                        .context(i18n.text("cli.download.error.resume_finish"))?;
                     if let Some(counts) = &reporter.0 {
                         counts.cache_write_bytes.fetch_add(bytes, Relaxed);
                     }
                     ensure!(
                         entry.restore(&output).await?.is_some(),
-                        "cached file failed verification"
+                        i18n.text("cli.download.error.cache_verify")
                     );
                     Ok(())
                 },
@@ -467,15 +511,9 @@ async fn save(
         task,
         pending: 0,
     });
-    let mut report = transfer(
-        &engine,
-        url,
-        writer,
-        None,
-        reporting,
-        task,
-        async |digest, _| publish(temp, &output, sha256.as_deref(), digest),
-    )
+    let mut report = transfer(&engine, url, writer, None, context, async |digest, _| {
+        publish(temp, &output, sha256.as_deref(), digest, i18n)
+    })
     .await?;
     if let Some(entry) = cache {
         report["cache"] = match entry.store(&output).await {
@@ -486,7 +524,7 @@ async fn save(
                 json!("stored")
             }
             Err(_) => {
-                eprintln!("Warning: verified output saved, cache write failed");
+                eprintln!("{}", i18n.text("cli.download.warning.cache_write"));
                 json!("store_failed")
             }
         };
@@ -500,11 +538,15 @@ pub async fn bench(
     url: String,
     concurrency: Vec<usize>,
     reporting: Reporting,
+    i18n: I18n,
 ) -> Result<()> {
-    let url = validate_url(Url::parse(&url)?)?;
+    let url = validate_url(
+        Url::parse(&url).context(i18n.text("cli.download.error.invalid_url"))?,
+        i18n,
+    )?;
     ensure!(
         !concurrency.is_empty() && concurrency.iter().all(|n| (1..=32).contains(n)),
-        "expected concurrency values in 1..=32"
+        i18n.text("cli.bench.error.concurrency")
     );
     let mut baseline = None;
     for count in concurrency {
@@ -516,12 +558,15 @@ pub async fn bench(
             url.clone(),
             tokio::io::sink(),
             None,
-            reporting,
-            &Task::default(),
+            TransferContext {
+                reporting,
+                task: &Task::default(),
+                i18n,
+            },
             async |digest, _| {
                 ensure!(
                     baseline.get_or_insert_with(|| digest.to_owned()) == digest,
-                    "benchmark content changed"
+                    i18n.text("cli.bench.error.content_changed")
                 );
                 Ok(())
             },
@@ -539,22 +584,24 @@ mod tests {
 
     #[test]
     fn relative_redirects_are_bounded_and_strip_fragments() {
+        let i18n = I18n::default();
         let base = Url::parse("https://example.org/a/b").unwrap();
         let mut headers = HeaderMap::new();
-        assert!(redirect(&base, &headers, 0).is_err());
+        assert!(redirect(&base, &headers, 0, i18n).is_err());
         headers.insert(header::LOCATION, "../file?q=1#fragment".parse().unwrap());
-        let next = redirect(&base, &headers, MAX_REDIRECTS - 1).unwrap();
+        let next = redirect(&base, &headers, MAX_REDIRECTS - 1, i18n).unwrap();
         assert_eq!(next.as_str(), "https://example.org/file?q=1");
         assert_eq!(default_output(&next), Path::new("file"));
-        assert!(redirect(&base, &headers, MAX_REDIRECTS).is_err());
+        assert!(redirect(&base, &headers, MAX_REDIRECTS, i18n).is_err());
         for location in ["http://example.org", "file:///tmp/a", "//user@example.org"] {
             headers.insert(header::LOCATION, location.parse().unwrap());
-            assert!(redirect(&base, &headers, 0).is_err());
+            assert!(redirect(&base, &headers, 0, i18n).is_err());
         }
     }
 
     #[test]
     fn publish_verifies_before_creating_and_never_overwrites() {
+        let i18n = I18n::default();
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out");
         let make_temp = || {
@@ -562,12 +609,12 @@ mod tests {
             std::fs::write(temp.path(), b"new").unwrap();
             temp.into_temp_path()
         };
-        assert!(publish(make_temp(), &output, Some("ab"), "cd").is_err());
+        assert!(publish(make_temp(), &output, Some("ab"), "cd", i18n).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        publish(make_temp(), &output, Some("AB"), "ab").unwrap();
+        publish(make_temp(), &output, Some("AB"), "ab", i18n).unwrap();
         assert_eq!(std::fs::read(&output).unwrap(), b"new");
         std::fs::write(&output, b"existing").unwrap();
-        assert!(publish(make_temp(), &output, None, "ab").is_err());
+        assert!(publish(make_temp(), &output, None, "ab", i18n).is_err());
         assert_eq!(std::fs::read(output).unwrap(), b"existing");
     }
 }
