@@ -14,6 +14,7 @@
 | 代理配置、统计和退出 | `cargo test --locked -p bkmsd --test forward_config --test service_config --test service_stats --test shutdown` |
 | HTTPS 正向代理、动态 CA 与分片（Linux，需要 OpenSSL 3） | `cargo build --locked -p bkmsd && BKMSD_BINARY=target/debug/bkmsd uv run --no-project tests/forward_tls.py` |
 | 首次授权、拒绝记忆与透传回退（Linux） | `cargo build --locked -p bkmsd && uv run --no-project tests/forward_setup.py` |
+| 中英文语言选择、CLI 输出、TUI 和机器接口 | `cargo test --locked -p bkmsd --bin bkmsd --test cli --test statistics --test entrypoints` |
 
 回环源站可模拟弱 ETag、错位区间、传输中断和延迟结束。排查重复下载时，分别核对源站请求区间、实际发送字节和客户端收到的内容。一次探测通常多读一个字节。取消时应单独统计未消费的字节，不能把写入套接字的数据视为客户端已经读取。
 
@@ -40,7 +41,7 @@ python3 tests/verify_binary.py
 python3 tests/release_set.py
 ```
 
-冒烟测试会核对摘要、解压到含空格的临时路径、检查版本和服务文件，再预检两种代理并从回环源站下载小文件。它不会注册服务。二进制格式和发行集合测试使用合成数据，不能替代目标平台上的实际运行。
+冒烟测试会核对摘要、解压到含空格的临时路径、检查版本和服务文件，再预检两种代理并从回环源站下载小文件。它还会在只有发行程序的临时目录运行中英文帮助和 `status`，并逐字节比较 JSON 和 CSV。Linux 和 macOS 使用伪终端，Windows 使用独立的原生控制台，分别启动两种语言的 TUI，验证界面内容及 `q` 退出。二进制格式和发行集合测试使用合成数据，目标平台仍需运行自身的发行包。
 
 Linux 上可用 `bash tests/systemd_manager.sh` 模拟管理命令。运行 `bash tests/systemd.sh` 或加上 `--forward` 会在当前用户的 systemd 环境中启动并停止真实临时服务，需单独安排。
 
@@ -60,7 +61,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 统计测试在独立目录中验证双向 HTTP、CONNECT、并行持久化、范围清理、隐私和数据库故障。打包冒烟测试使用提取出的程序验证历史查询和离线状态。已有回环测试覆盖分片成功、弱网络、缓存、共享和续传。
 
-终端验收可在代理启动前、运行中、停止后和重新启动后分别打开 `bkmsd tui`。在七页切换并确认历史、趋势、当前任务和服务状态，验证宽字符、缩窗、暂停、搜索、详情、`NO_COLOR`、q 和 Ctrl+C。Windows 的原生终端和 macOS 应由对应发布目标验证。
+终端验收可将解压得到的程序单独复制到一个空目录，分别运行 `bkmsd tui --lang en` 和 `bkmsd tui --lang zh-CN`。在七页切换并确认历史、趋势、当前任务和服务状态，验证宽字符、缩窗、暂停、搜索、详情、`NO_COLOR`、q 和 Ctrl+C。暂停后在详情和帮助中按大写 `L`，确认文本立即切换且详情记录保持一致。在搜索框输入 `L`，确认查询收到字符。检查实时、缓存、离线提示，并在 Windows 和 macOS 原生终端用 `--lang auto` 核对系统首选语言与字体。
+
+需要断言具体英文文案的子进程应显式设置 `BKMSD_LANG=en` 或 `--lang en`。测试自动语言识别时应清除继承的语言覆盖。解析 `Listening on http://…`、`--version`、JSON 和 CSV 的脚本可直接在中英文环境下运行。
 
 Linux 回环性能基准使用固定负载、固定并发和独立统计目录。统计功能本身仅使用 Rust 可执行文件。Python 用于运行测试负载。
 

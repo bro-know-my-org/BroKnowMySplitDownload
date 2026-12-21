@@ -17,6 +17,26 @@ bkmsd download "$URL" -o file.tar.gz
 
 若已取得预编译包，请按[安装指南](packaging/INSTALL.md)核对校验和并解压。仓库的 CI 工作流生成构建产物，不会自动公开发布或签名。
 
+## 界面语言
+
+命令行帮助、统计、诊断和终端仪表盘支持简体中文和英文。首次运行跟随系统语言，中文环境使用简体中文，其他环境使用英文。Linux 依次使用首个非空的 `LC_ALL`、`LC_MESSAGES`、`LANG`。macOS 和 Windows 使用当前用户的首选界面语言。
+
+```sh
+bkmsd --lang zh-CN --help
+bkmsd stats --lang en --help
+BKMSD_LANG=zh-CN bkmsd status
+bkmsd --config bkmsd.toml doctor
+```
+
+语言设置依次取 `--lang`、`BKMSD_LANG`、显式指定的 TOML 配置和系统语言。支持 `auto`、`en`、`en-US`、`zh`、`zh-CN`，大小写和下划线写法均可。显式指定 `auto` 会直接使用系统语言。
+
+```toml
+[ui]
+language = "zh-CN"
+```
+
+命令和参数拼写、确认词 `yes`、JSON、CSV 以及 `Listening on http://…` 启动行沿用原有格式。Clap 解析错误、操作系统或第三方错误原文仍可能显示英文。两份语言资源已嵌入发行程序。
+
 ## 分片与测速
 
 默认分片阈值为 8 MiB，每片 2 MiB，最多 4 路并发，下载窗口为 16 MiB。并行下载要求源站提供强 ETag、准确响应 Range 请求，并返回未经内容编码的文件。条件不满足时通常按普通流下载。传输中若发现版本变化或区间不符，下载可能中断。
@@ -132,7 +152,7 @@ bkmsd tui
 bkmsd doctor
 ```
 
-TUI 每秒刷新一次，使用数字键或 Tab 切页，方向键或 j/k 移动，Enter 看详情，Esc 返回。用 / 搜索，s 排序，f 筛选，p 暂停，? 查看帮助，q 退出。可用 `--refresh-secs` 调节刷新周期。退出 TUI 后代理继续运行。
+TUI 每秒刷新一次，使用数字键或 Tab 切页，方向键或 j/k 移动，Enter 看详情，Esc 返回。用 / 搜索，s 排序，f 筛选，p 暂停，? 查看帮助，q 退出。大写 `L` 切换当前会话的语言，搜索框打开时会输入 `L`。可用 `--refresh-secs` 调节刷新周期。退出 TUI 后代理继续运行。
 
 - `stats session` 查看在线进程自启动以来的计数。`today`、`yesterday`、`week`、`month`、`year`、`total` 查询已刷新到磁盘的历史。区间日期按本地时区，`--from` 和 `--to` 包含指定日期。
 - `stats export --format csv` 和 `stats export --format json` 将结果写到标准输出，可用 `--dataset history`、`domains`、`errors` 或 `acceleration` 选择数据集。
