@@ -1,12 +1,15 @@
 use super::{
     config::Settings,
     dates::{Period, display},
-    ipc,
+    ipc, labels,
     model::{Method, Metrics, Outcome, Snapshot, TaskRecord, VERSION},
     paths,
     store::{Filter, Retention, Sort, Store},
+    tui,
 };
+use crate::i18n::{I18n, Language};
 use anyhow::{Context, Result, ensure};
+
 use chrono::NaiveDate;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -90,8 +93,8 @@ enum Dataset {
     Acceleration,
 }
 
-pub async fn run(options: Options, settings: Settings) -> Result<()> {
-    let root = paths::root(&settings)?;
+pub async fn run(options: Options, settings: Settings, i18n: I18n) -> Result<()> {
+    let root = paths::root(&settings, i18n)?;
     let command = options.command.unwrap_or(Query::Today);
     if matches!(command, Query::Session | Query::Live { .. }) {
         ensure!(
@@ -104,24 +107,23 @@ pub async fn run(options: Options, settings: Settings) -> Result<()> {
                 && !options.accelerated
                 && options.limit.is_none()
                 && options.sort.is_none(),
-            "session and live do not support history filters"
+            "{}",
+            i18n.text("cli.stats.live.history_filters")
         );
         let watch = matches!(command, Query::Live { watch: true });
         let session = matches!(command, Query::Session);
         loop {
-            let live = discover_all(&root).await?;
-            let warnings: Vec<_> = live.issues.iter().map(ipc::DiscoveryIssue::label).collect();
+            let live = discover_all(&root, i18n).await?;
             if options.json {
+                let warnings: Vec<_> = live.issues.iter().map(ipc::DiscoveryIssue::label).collect();
                 output_document(
                     json!({"schema_version": VERSION, "kind": if session { "session" } else { "live" },
                     "data": live.snapshots, "warnings": warnings,
                     "ipc_state": ipc_state(live.snapshots.len(), warnings.len())}),
                 )?;
             } else {
-                print_live(&live.snapshots, session, !warnings.is_empty())?;
-                for warning in &warnings {
-                    eprintln!("Stats IPC: {warning}");
-                }
+                print_live(&live.snapshots, session, !live.issues.is_empty(), i18n)?;
+                print_ipc_warnings(&live.issues, i18n);
             }
             if !watch {
                 return Ok(());
@@ -140,7 +142,7 @@ pub async fn run(options: Options, settings: Settings) -> Result<()> {
         Query::Year => Period::Year,
         _ => Period::Total,
     };
-    let range = period.range(options.from, options.to)?;
+    let range = period.range(options.from, options.to, i18n)?;
     if let Query::Clear { yes } = command {
         ensure!(
             options.domain.is_none()
@@ -150,21 +152,27 @@ pub async fn run(options: Options, settings: Settings) -> Result<()> {
                 && !options.accelerated
                 && options.limit.is_none()
                 && options.sort.is_none(),
-            "clear supports time filters only"
+            "{}",
+            i18n.text("cli.stats.clear.filters")
         );
         if !yes {
             ensure!(
                 io::stdin().is_terminal() && !options.json,
-                "confirmation required, use --yes"
+                "{}",
+                i18n.text("cli.stats.clear.required")
             );
-            eprint!("Remove statistics for the selected range? Type yes: ");
+            eprint!("{}", i18n.text("cli.stats.clear.confirm"));
             io::stderr().flush()?;
             let mut answer = String::new();
             io::stdin().lock().read_line(&mut answer)?;
-            ensure!(answer.trim() == "yes", "statistics were not cleared");
+            ensure!(
+                answer.trim() == "yes",
+                "{}",
+                i18n.text("cli.stats.clear.rejected")
+            );
         }
         let cleared = tokio::task::spawn_blocking(move || -> Result<bool> {
-            if !paths::prepare(&root, false)? || !root.join(paths::DATABASE).exists() {
+            if !paths::prepare(&root, false, i18n)? || !root.join(paths::DATABASE).exists() {
                 return Ok(false);
             }
             Store::writer(
@@ -180,18 +188,20 @@ pub async fn run(options: Options, settings: Settings) -> Result<()> {
         }
         println!(
             "{}",
-            if cleared {
-                "Statistics cleared"
+            i18n.text(if cleared {
+                "cli.stats.clear.done"
             } else {
-                "No statistics to clear"
-            }
+                "cli.stats.clear.empty"
+            })
         );
         return Ok(());
     }
     let domain = options
         .domain
         .as_deref()
-        .map(|host| super::config::normalize_host(host).context("invalid domain filter"))
+        .map(|host| {
+            super::config::normalize_host(host).context(i18n.text("cli.stats.invalid_domain"))
+        })
         .transpose()?;
     let mut filter = Filter {
         range,
@@ -225,13 +235,15 @@ pub async fn run(options: Options, settings: Settings) -> Result<()> {
     if matches!(dataset, Dataset::Totals | Dataset::Acceleration) {
         ensure!(
             options.limit.is_none() && options.sort.is_none(),
-            "--limit and --sort require a row dataset"
+            "{}",
+            i18n.text("cli.stats.row_options")
         );
     }
     if matches!(dataset, Dataset::Totals) {
         ensure!(
             filter.domain.is_none() && filter.outcome.is_none() && filter.method.is_none(),
-            "domain, outcome and method filters apply to task and domain queries"
+            "{}",
+            i18n.text("cli.stats.task_filters")
         );
     }
     if let Some(format) = export
@@ -244,11 +256,13 @@ pub async fn run(options: Options, settings: Settings) -> Result<()> {
         if options.limit.is_none() {
             filter.limit = usize::MAX;
         }
-        return tokio::task::spawn_blocking(move || export_rows(&root, dataset, format, &filter))
-            .await?;
+        return tokio::task::spawn_blocking(move || {
+            export_rows(&root, dataset, format, &filter, i18n)
+        })
+        .await?;
     }
     let data = tokio::task::spawn_blocking(move || {
-        let store = reader(&root)?;
+        let store = reader(&root, i18n)?;
         query(store.as_ref(), dataset, &mut filter)
     })
     .await??;
@@ -256,7 +270,7 @@ pub async fn run(options: Options, settings: Settings) -> Result<()> {
         Some(Format::Csv) => output_csv(dataset, data),
         Some(Format::Json) => output_json(dataset.name(), data),
         None if options.json => output_json(dataset.name(), data),
-        None => print_data(dataset, data),
+        None => print_data(dataset, data, i18n),
     }
 }
 
@@ -303,19 +317,19 @@ fn query(store: Option<&Store>, dataset: Dataset, filter: &mut Filter) -> Result
     Ok(response)
 }
 
-pub fn reader(root: &Path) -> Result<Option<Store>> {
-    if paths::prepare(root, false)? {
+fn reader(root: &Path, i18n: I18n) -> Result<Option<Store>> {
+    if paths::prepare(root, false, i18n)? {
         Store::reader(&root.canonicalize()?.join(paths::DATABASE))
-            .context("statistics database cannot be read")
+            .context(i18n.text("cli.stats.unreadable_database"))
     } else {
         Ok(None)
     }
 }
 
-async fn discover_all(root: &Path) -> Result<ipc::Discovery> {
+async fn discover_all(root: &Path, i18n: I18n) -> Result<ipc::Discovery> {
     let root = root.to_path_buf();
     let check = root.clone();
-    if !tokio::task::spawn_blocking(move || paths::prepare_dir(&check, false)).await?? {
+    if !tokio::task::spawn_blocking(move || paths::prepare_dir(&check, false, i18n)).await?? {
         return Ok(ipc::Discovery::default());
     }
     let mut discovery = ipc::discover_with_diagnostics(&root).await;
@@ -346,18 +360,18 @@ fn ipc_state(instances: usize, warnings: usize) -> &'static str {
     }
 }
 
-pub async fn status(settings: Settings, json: bool) -> Result<()> {
-    let root = paths::root(&settings)?;
-    let discovery = discover_all(&root).await?;
+pub async fn status(settings: Settings, json: bool, i18n: I18n) -> Result<()> {
+    let root = paths::root(&settings, i18n)?;
+    let discovery = discover_all(&root, i18n).await?;
     let live = discovery.snapshots;
-    let warnings: Vec<_> = discovery
-        .issues
-        .iter()
-        .map(ipc::DiscoveryIssue::label)
-        .collect();
     let database = tokio::task::spawn_blocking(move || database_info(&root)).await?;
     let online = live.iter().any(|instance| instance.listen.is_some());
     if json {
+        let warnings: Vec<_> = discovery
+            .issues
+            .iter()
+            .map(ipc::DiscoveryIssue::label)
+            .collect();
         return output_json(
             "status",
             json!({
@@ -367,17 +381,52 @@ pub async fn status(settings: Settings, json: bool) -> Result<()> {
             }),
         );
     }
-    print_live(&live, false, !warnings.is_empty())?;
+    print_live(&live, false, !discovery.issues.is_empty(), i18n)?;
     println!(
-        "Database {} · {} · mode {:?}",
-        database.state,
-        bytes(database.bytes),
-        settings.mode
+        "{}",
+        i18n.format(
+            "cli.status.database",
+            &[
+                ("state", &i18n.text(database_state_key(database.state))),
+                ("size", &bytes(database.bytes)),
+                ("mode", &labels::mode(i18n, settings.mode)),
+            ]
+        )
     );
-    for warning in warnings {
-        eprintln!("Stats IPC: {warning}");
-    }
+    print_ipc_warnings(&discovery.issues, i18n);
     Ok(())
+}
+
+pub(super) fn ipc_issue_label(issue: ipc::DiscoveryIssue, i18n: I18n) -> &'static str {
+    use ipc::DiscoveryIssue::*;
+    i18n.text(match issue {
+        Incompatible => "cli.stats.ipc.incompatible",
+        Invalid => "cli.stats.ipc.invalid",
+        TooLarge => "cli.stats.ipc.too_large",
+        TimedOut => "cli.stats.ipc.timed_out",
+        Unavailable(_) => "cli.stats.ipc.unavailable",
+    })
+}
+
+fn print_ipc_warnings(issues: &[ipc::DiscoveryIssue], i18n: I18n) {
+    for &issue in issues {
+        eprintln!(
+            "{}",
+            i18n.format(
+                "cli.stats.ipc.warning",
+                &[("warning", &ipc_issue_label(issue, i18n))]
+            )
+        );
+    }
+}
+
+pub(super) fn database_state_key(state: &'static str) -> &'static str {
+    match state {
+        "ready" => "cli.status.database_ready",
+        "absent" => "cli.status.database_absent",
+        "unavailable" => "cli.status.database_unavailable",
+        _ => state,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -387,7 +436,7 @@ pub struct DatabaseInfo {
 }
 
 pub fn database_info(root: &Path) -> DatabaseInfo {
-    let state = match paths::prepare(root, false).and_then(|exists| {
+    let state = match paths::prepare(root, false, I18n::default()).and_then(|exists| {
         if exists {
             Store::inspect(&root.canonicalize()?.join(paths::DATABASE))
         } else {
@@ -417,68 +466,91 @@ fn database_size(root: &Path) -> u64 {
     .sum()
 }
 
-fn print_live(instances: &[Snapshot], session: bool, unavailable: bool) -> Result<()> {
+fn print_live(instances: &[Snapshot], session: bool, unavailable: bool, i18n: I18n) -> Result<()> {
     let mut out = io::stdout().lock();
     if instances.is_empty() {
         writeln!(
             out,
             "{}",
-            if unavailable {
-                "BKMSD monitor unavailable"
+            i18n.text(if unavailable {
+                "cli.stats.live.unavailable"
             } else {
-                "No online BKMSD monitor"
-            }
+                "cli.stats.live.offline"
+            })
         )?;
     }
     for instance in instances {
         writeln!(
             out,
-            "{:?} {} · PID {} · {}s · {:?}",
-            instance.entry,
-            instance
-                .listen
-                .map(|address| address.to_string())
-                .unwrap_or_default(),
-            instance.pid,
-            instance.uptime_secs,
-            instance.mode
+            "{}",
+            i18n.format(
+                "cli.stats.live.instance",
+                &[
+                    ("entry", &labels::entry(i18n, instance.entry)),
+                    (
+                        "listen",
+                        &instance
+                            .listen
+                            .map(|addr| addr.to_string())
+                            .unwrap_or_default()
+                    ),
+                    ("pid", &instance.pid),
+                    ("uptime", &instance.uptime_secs),
+                    ("mode", &labels::mode(i18n, instance.mode)),
+                ]
+            )
         )?;
         if session {
-            print_metrics(&mut out, instance.metrics)?;
+            print_metrics(&mut out, instance.metrics, i18n)?;
         } else {
             writeln!(
                 out,
-                "  ↓ {}/s  ↑ {}/s  peak ↓ {}/s  ↑ {}/s  · {} tasks · {} connections",
-                bytes(instance.speed.download_bytes_per_sec),
-                bytes(instance.speed.upload_bytes_per_sec),
-                bytes(instance.peak_download_bytes_per_sec),
-                bytes(instance.peak_upload_bytes_per_sec),
-                instance.active_tasks,
-                instance.active_connections
+                "{}",
+                i18n.format(
+                    "cli.stats.live.speed",
+                    &[
+                        ("download", &bytes(instance.speed.download_bytes_per_sec)),
+                        ("upload", &bytes(instance.speed.upload_bytes_per_sec)),
+                        (
+                            "peak_download",
+                            &bytes(instance.peak_download_bytes_per_sec)
+                        ),
+                        ("peak_upload", &bytes(instance.peak_upload_bytes_per_sec)),
+                        ("tasks", &instance.active_tasks),
+                        ("connections", &instance.active_connections),
+                    ]
+                )
             )?;
         }
     }
     Ok(())
 }
 
-fn print_data(dataset: Dataset, data: Value) -> Result<()> {
+fn print_data(dataset: Dataset, data: Value, i18n: I18n) -> Result<()> {
     let mut out = io::stdout().lock();
     match dataset {
-        Dataset::Totals => {
-            print_metrics(&mut out, serde_json::from_value(data["metrics"].clone())?)?
-        }
+        Dataset::Totals => print_metrics(
+            &mut out,
+            serde_json::from_value(data["metrics"].clone())?,
+            i18n,
+        )?,
         Dataset::History | Dataset::Errors => {
             let records: Vec<TaskRecord> = serde_json::from_value(data)?;
             if records.is_empty() {
-                writeln!(out, "No matching records")?;
+                writeln!(out, "{}", i18n.text("cli.stats.history.empty"))?;
             }
+            let label_width = if i18n.language() == Language::Zh {
+                10
+            } else {
+                0
+            };
             for task in records {
                 writeln!(
                     out,
-                    "{}  {:10?}  {:10?}  {:>11}  {:>11}/s  {:.2}s  {}{}{}",
+                    "{}  {}  {}  {:>11}  {:>11}/s  {:.2}s  {}{}{}",
                     display(task.ended_at),
-                    task.outcome,
-                    task.method,
+                    pad_right(labels::outcome(i18n, task.outcome), label_width),
+                    pad_right(labels::method(i18n, task.method), label_width),
                     bytes(task.delivered_bytes),
                     bytes(task.average_bytes_per_sec),
                     task.elapsed_millis as f64 / 1000.0,
@@ -488,50 +560,164 @@ fn print_data(dataset: Dataset, data: Value) -> Result<()> {
                         .map(|name| format!(" / {name}"))
                         .unwrap_or_default(),
                     task.error
-                        .map(|error| format!("  {error:?}"))
+                        .map(|error| format!("  {}", labels::error(i18n, error)))
                         .unwrap_or_default()
                 )?;
                 if let Some(reason) = task.observation.reason {
-                    writeln!(out, "  {reason:?}")?;
+                    writeln!(out, "  {}", labels::history_reason(i18n, reason))?;
                 }
             }
         }
         Dataset::Domains => {
-            let rows = data.as_array().context("invalid domain result")?;
+            let rows = data
+                .as_array()
+                .context(i18n.text("cli.stats.domains.invalid"))?;
             if rows.is_empty() {
-                writeln!(out, "No matching domain records")?;
+                writeln!(out, "{}", i18n.text("cli.stats.domains.empty"))?;
             }
             for row in rows {
                 let totals = &row["totals"];
                 writeln!(
                     out,
-                    "{:<30} ↓ {:>11} ↑ {:>11}  {} requests  {} downloads  {} retries  {} limited",
-                    row["domain"].as_str().unwrap_or_default(),
+                    "{} ↓ {:>11} ↑ {:>11}  {}",
+                    pad_right(row["domain"].as_str().unwrap_or_default(), 30),
                     bytes(totals["delivered_bytes"].as_u64().unwrap_or_default()),
                     bytes(totals["upload_bytes"].as_u64().unwrap_or_default()),
-                    totals["requests"],
-                    totals["tasks"],
-                    totals["retries"],
-                    totals["rate_limits"]
+                    i18n.format(
+                        "cli.stats.domains.counts",
+                        &[
+                            ("requests", &totals["requests"]),
+                            ("downloads", &totals["tasks"]),
+                            ("retries", &totals["retries"]),
+                            ("limited", &totals["rate_limits"]),
+                        ]
+                    )
                 )?;
             }
         }
         Dataset::Acceleration => {
-            writeln!(out, "Observed outcomes and fallback reasons")?;
-            serde_json::to_writer_pretty(&mut out, &data)?;
+            let no_baseline = data["estimate"].is_null();
+            writeln!(out, "{}", i18n.text("cli.stats.acceleration.heading"))?;
+            let display = if i18n.language() == Language::En {
+                data
+            } else {
+                localize_acceleration("", data, i18n)
+            };
+            serde_json::to_writer_pretty(&mut out, &display)?;
             writeln!(out)?;
-            if data["estimate"].is_null() {
-                writeln!(out, "Estimated speedup  N/A (no comparable baseline)")?;
+            if no_baseline {
+                writeln!(out, "{}", i18n.text("cli.stats.acceleration.no_baseline"))?;
             }
         }
     }
     Ok(())
 }
 
-fn print_metrics(out: &mut impl Write, metrics: Metrics) -> Result<()> {
+fn pad_right(text: &str, width: usize) -> String {
+    let padding = width.saturating_sub(ratatui::text::Span::raw(text).width());
+    format!("{text}{:padding$}", "")
+}
+
+fn localize_acceleration(section: &str, value: Value, i18n: I18n) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let label = match section {
+                        "methods" => serde_json::from_value(Value::String(key.clone()))
+                            .map(|method| labels::method(i18n, method))
+                            .unwrap_or(&key),
+                        "outcomes" => serde_json::from_value(Value::String(key.clone()))
+                            .map(|outcome| labels::outcome(i18n, outcome))
+                            .unwrap_or(&key),
+                        "errors" => serde_json::from_value(Value::String(key.clone()))
+                            .map(|error| labels::error(i18n, error))
+                            .unwrap_or(&key),
+                        _ => acceleration_label(&key, i18n),
+                    };
+                    (label.to_owned(), localize_acceleration(&key, value, i18n))
+                })
+                .collect(),
+        ),
+        Value::Array(mut reasons) if section == "reasons" => {
+            for item in &mut reasons {
+                if let Ok(reason) = serde_json::from_value(item[0].clone()) {
+                    item[0] = Value::String(labels::reason(i18n, reason).to_owned());
+                }
+            }
+            Value::Array(reasons)
+        }
+        _ => value,
+    }
+}
+
+fn acceleration_label(field: &str, i18n: I18n) -> &str {
+    i18n.text(match field {
+        "totals" => "cli.stats.acceleration.totals",
+        "methods" => "cli.stats.acceleration.methods",
+        "errors" => "cli.stats.acceleration.errors",
+        "reasons" => "cli.stats.acceleration.reasons",
+        "peak_concurrency" => "cli.stats.acceleration.peak_concurrency",
+        "estimate" => "cli.stats.acceleration.estimate",
+        "requests" => "cli.stats.metrics.requests",
+        "upload_bytes" => "cli.stats.acceleration.upload_bytes",
+        "accelerated_downloads" => "cli.stats.acceleration.accelerated_downloads",
+        "tasks" => "cli.stats.acceleration.tasks",
+        "delivered_bytes" => "cli.stats.acceleration.delivered_bytes",
+        "upstream_bytes" => "cli.stats.metrics.upstream_bytes",
+        "elapsed_millis" => "cli.stats.acceleration.elapsed_millis",
+        "retries" => "cli.stats.acceleration.retries",
+        "rate_limits" => "cli.stats.metrics.rate_limits",
+        "outcomes" => "cli.stats.acceleration.outcomes",
+        "samples" => "cli.stats.acceleration.samples",
+        "baseline_bytes_per_sec" => "cli.stats.acceleration.baseline_bytes_per_sec",
+        "actual_bytes_per_sec" => "cli.stats.acceleration.actual_bytes_per_sec",
+        "speedup" => "cli.stats.acceleration.speedup",
+        "saved_seconds" => "cli.stats.acceleration.saved_seconds",
+        _ => return field,
+    })
+}
+
+fn metric_label(name: &str, i18n: I18n) -> &str {
+    i18n.text(match name {
+        "upstream_bytes" => "cli.stats.metrics.upstream_bytes",
+        "upstream_upload_bytes" => "cli.stats.metrics.upstream_upload_bytes",
+        "client_received_bytes" => "cli.stats.metrics.client_received_bytes",
+        "client_sent_bytes" => "cli.stats.metrics.client_sent_bytes",
+        "file_written_bytes" => "cli.stats.metrics.file_written_bytes",
+        "stream_bytes" => "cli.stats.metrics.stream_bytes",
+        "segment_bytes" => "cli.stats.metrics.segment_bytes",
+        "probe_bytes" => "cli.stats.metrics.probe_bytes",
+        "retry_bytes" => "cli.stats.metrics.retry_bytes",
+        "discarded_segment_bytes" => "cli.stats.metrics.discarded_segment_bytes",
+        "tunnel_download_bytes" => "cli.stats.metrics.tunnel_download_bytes",
+        "tunnel_upload_bytes" => "cli.stats.metrics.tunnel_upload_bytes",
+        "cache_hit_bytes" => "cli.stats.metrics.cache_hit_bytes",
+        "cache_write_bytes" => "cli.stats.metrics.cache_write_bytes",
+        "shared_bytes" => "cli.stats.metrics.shared_bytes",
+        "requests" => "cli.stats.metrics.requests",
+        "logical_requests" => "cli.stats.metrics.logical_requests",
+        "segment_requests" => "cli.stats.metrics.segment_requests",
+        "probe_requests" => "cli.stats.metrics.probe_requests",
+        "retry_requests" => "cli.stats.metrics.retry_requests",
+        "rate_limits" => "cli.stats.metrics.rate_limits",
+        "started_tasks" => "cli.stats.metrics.started_tasks",
+        "completed_tasks" => "cli.stats.metrics.completed_tasks",
+        "failed_tasks" => "cli.stats.metrics.failed_tasks",
+        "cancelled_tasks" => "cli.stats.metrics.cancelled_tasks",
+        "accelerated_tasks" => "cli.stats.metrics.accelerated_tasks",
+        "tunnels" => "cli.stats.metrics.tunnels",
+        "errors" => "cli.stats.metrics.errors",
+        "dropped_records" => "cli.stats.metrics.dropped_records",
+        _ => return name,
+    })
+}
+
+fn print_metrics(out: &mut impl Write, metrics: Metrics, i18n: I18n) -> Result<()> {
     for (name, value) in serde_json::to_value(metrics)?
         .as_object()
-        .context("invalid metric data")?
+        .context(i18n.text("cli.stats.metrics.invalid"))?
     {
         let count = value.as_u64().unwrap_or_default();
         let value = if name.ends_with("_bytes") {
@@ -539,7 +725,11 @@ fn print_metrics(out: &mut impl Write, metrics: Metrics) -> Result<()> {
         } else {
             count.to_string()
         };
-        writeln!(out, "{:<27}  {value:>13}", name.replace('_', " "))?;
+        writeln!(
+            out,
+            "{}  {value:>13}",
+            pad_right(metric_label(name, i18n), 27)
+        )?;
     }
     Ok(())
 }
@@ -641,8 +831,14 @@ fn output_csv(dataset: Dataset, data: Value) -> Result<()> {
     Ok(())
 }
 
-fn export_rows(root: &Path, dataset: Dataset, format: Format, filter: &Filter) -> Result<()> {
-    let store = reader(root)?;
+fn export_rows(
+    root: &Path,
+    dataset: Dataset,
+    format: Format,
+    filter: &Filter,
+    i18n: I18n,
+) -> Result<()> {
+    let store = reader(root, i18n)?;
     let mut out = io::stdout().lock();
     match format {
         Format::Json => write!(
@@ -695,14 +891,15 @@ pub async fn tui(
     settings: Settings,
     refresh_secs: Option<u64>,
     ca_dir: Option<PathBuf>,
+    i18n: I18n,
 ) -> Result<()> {
-    use super::tui::{self, AccelerationView, Data, DomainView, Page};
-    let root = paths::root(&settings)?;
+    use super::tui::{AccelerationView, Data, DomainView, Page};
+    let root = paths::root(&settings, i18n)?;
     let retention = retention(&settings);
     tui::run(
         refresh_secs.unwrap_or(settings.sample_secs),
         async |page, refresh_history| {
-            let (live, live_warning) = match discover_all(&root).await {
+            let (live, live_warning) = match discover_all(&root, i18n).await {
                 Ok(discovery) => (discovery.snapshots, !discovery.issues.is_empty()),
                 Err(_) => (Vec::new(), true),
             };
@@ -714,7 +911,7 @@ pub async fn tui(
                 let flush = settings.flush_secs;
                 let historical = tokio::task::spawn_blocking(move || -> Result<_> {
                     let mut data = Data::default();
-                    let stored = reader(&root);
+                    let stored = reader(&root, i18n);
                     if page == Page::Service {
                         let database = match &stored {
                             Ok(Some(_)) => "ready",
@@ -733,7 +930,11 @@ pub async fn tui(
                                 format!("{sample}s · SQLite flush {flush}s"),
                             ),
                         ];
-                        data.service.extend(super::doctor::ca_summary(ca_dir));
+                        data.service
+                            .extend(super::doctor::ca_summary(ca_dir).into_iter().map(|check| {
+                                let (label, message) = check.render(i18n);
+                                (label.to_owned(), message)
+                            }));
                         return Ok(data);
                     }
                     let Some(store) = stored? else {
@@ -746,8 +947,8 @@ pub async fn tui(
                     };
                     match page {
                         Page::Overview => {
-                            data.today = store.totals(Period::Today.range(None, None)?)?;
-                            data.total = store.totals(Period::Total.range(None, None)?)?;
+                            data.today = store.totals(Period::Today.range(None, None, i18n)?)?;
+                            data.total = store.totals(Period::Total.range(None, None, i18n)?)?;
                         }
                         Page::History => data.history = store.history(&filter)?,
                         Page::Errors => {

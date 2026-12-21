@@ -12,6 +12,8 @@ use time::OffsetDateTime;
 use tokio::{net::TcpStream, time::timeout};
 use url::Url;
 
+use crate::i18n::{I18n, Language};
+
 use super::{cli, config::Settings, ipc, model::Entry, paths};
 
 mod online;
@@ -41,16 +43,15 @@ enum Status {
     Skipped,
 }
 
-#[derive(Serialize)]
 struct Check {
     id: &'static str,
     status: Status,
-    message: String,
+    message: Message,
     suggestion: Option<&'static str>,
 }
 
 impl Check {
-    fn new(id: &'static str, status: Status, message: impl Into<String>) -> Self {
+    fn new(id: &'static str, status: Status, message: impl Into<Message>) -> Self {
         Self {
             id,
             status,
@@ -62,6 +63,88 @@ impl Check {
     fn suggest(mut self, suggestion: &'static str) -> Self {
         self.suggestion = matches!(self.status, Status::Warn | Status::Fail).then_some(suggestion);
         self
+    }
+
+    fn label(&self, i18n: I18n) -> &'static str {
+        i18n.text(match self.id {
+            "configuration" => "doctor.check.configuration",
+            "ipc" => "doctor.check.ipc",
+            "proxy_listener" => "doctor.check.proxy_listener",
+            "stats_directory" => "doctor.check.stats_directory",
+            "stats_database" => "doctor.check.stats_database",
+            "stats_disk_space" => "doctor.check.stats_disk_space",
+            "ca_certificate" => "doctor.check.ca_certificate",
+            "ca_key_permissions" => "doctor.check.ca_key_permissions",
+            "ca_trust" => "doctor.check.ca_trust",
+            "ca_automatic" => "doctor.check.ca_automatic",
+            "npm_proxy" => "doctor.check.npm_proxy",
+            "http_forwarding" => "doctor.check.http_forwarding",
+            "https_forwarding" => "doctor.check.https_forwarding",
+            "range" => "doctor.check.range",
+            _ => return self.id,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Message {
+    key: &'static str,
+    args: Vec<(&'static str, Argument)>,
+}
+
+#[derive(Clone, Debug)]
+enum Argument {
+    Value(String),
+    Text(&'static str),
+    Issue(ipc::DiscoveryIssue),
+}
+
+impl From<&'static str> for Message {
+    fn from(key: &'static str) -> Self {
+        Self {
+            key,
+            args: Vec::new(),
+        }
+    }
+}
+
+impl Message {
+    fn with(mut self, name: &'static str, value: impl ToString) -> Self {
+        self.args.push((name, Argument::Value(value.to_string())));
+        self
+    }
+
+    fn with_text(mut self, name: &'static str, key: &'static str) -> Self {
+        self.args.push((name, Argument::Text(key)));
+        self
+    }
+
+    fn render(&self, i18n: I18n) -> String {
+        use std::{borrow::Cow, fmt::Display};
+
+        if self.args.is_empty() {
+            return i18n.text(self.key).to_owned();
+        }
+        let rendered: Vec<_> = self
+            .args
+            .iter()
+            .map(|(name, arg)| {
+                let value = match arg {
+                    Argument::Value(value) => Cow::Borrowed(value.as_str()),
+                    Argument::Text(key) => Cow::Borrowed(i18n.text(key)),
+                    Argument::Issue(issue) if i18n.language() == Language::En => {
+                        Cow::Owned(format!("{issue:?}"))
+                    }
+                    Argument::Issue(issue) => Cow::Borrowed(cli::ipc_issue_label(*issue, i18n)),
+                };
+                (*name, value)
+            })
+            .collect();
+        let args: Vec<_> = rendered
+            .iter()
+            .map(|(name, value)| (*name, value as &dyn Display))
+            .collect();
+        i18n.format(self.key, &args)
     }
 }
 
@@ -76,19 +159,16 @@ pub async fn run(
     settings: Settings,
     configured_listen: Option<SocketAddr>,
     ca_dir: Option<PathBuf>,
+    i18n: I18n,
 ) -> Result<()> {
     let config_ok = configured_listen.is_none_or(|addr| addr.ip().is_loopback());
     let (status, message) = if config_ok {
-        (
-            Status::Ok,
-            "Configuration loaded and forward listen address is valid.",
-        )
+        (Status::Ok, "doctor.configuration.valid")
     } else {
-        (Status::Fail, "Forward listen address is outside loopback.")
+        (Status::Fail, "doctor.configuration.non_loopback")
     };
     let mut checks = vec![
-        Check::new("configuration", status, message)
-            .suggest("Set forward.listen to a loopback address such as 127.0.0.1:8899."),
+        Check::new("configuration", status, message).suggest("doctor.configuration.suggestion"),
     ];
     let (storage, ca) = tokio::join!(
         tokio::task::spawn_blocking(move || storage_checks(&settings)),
@@ -133,9 +213,9 @@ pub async fn run(
         );
     } else {
         let message = if options.online {
-            "The local forward proxy is unreachable."
+            "doctor.online.unreachable"
         } else {
-            "Use --online to enable this probe."
+            "doctor.online.disabled"
         };
         for id in ["http_forwarding", "https_forwarding", "range"] {
             checks.push(Check::new(id, Status::Skipped, message));
@@ -144,60 +224,78 @@ pub async fn run(
 
     let failed = checks.iter().any(|check| check.status == Status::Fail);
     if options.json {
+        // The English messages and suggestions are part of the JSON report contract.
+        let english = I18n::new(Language::En);
+        let checks: Vec<_> = checks
+            .iter()
+            .map(|check| {
+                serde_json::json!({
+                    "id": check.id,
+                    "status": check.status,
+                    "message": check.message.render(english),
+                    "suggestion": check.suggestion.map(|key| english.text(key)),
+                })
+            })
+            .collect();
         cli::output_json(
             "doctor",
             serde_json::json!({ "online": options.online, "checks": checks }),
         )?;
     } else {
         for check in checks {
-            let status = match check.status {
-                Status::Ok => "OK",
-                Status::Warn => "WARN",
-                Status::Fail => "FAIL",
-                Status::Skipped => "SKIP",
-            };
-            println!("[{status}] {}  {}", check.id, check.message);
+            let status = i18n.text(match check.status {
+                Status::Ok => "doctor.status.ok",
+                Status::Warn => "doctor.status.warn",
+                Status::Fail => "doctor.status.fail",
+                Status::Skipped => "doctor.status.skipped",
+            });
+            println!(
+                "[{status}] {}  {}",
+                check.label(i18n),
+                check.message.render(i18n)
+            );
             if let Some(suggestion) = check.suggestion {
-                println!("  {suggestion}");
+                println!("  {}", i18n.text(suggestion));
             }
         }
     }
     if failed {
-        bail!("doctor found failed checks");
+        bail!("{}", i18n.text("doctor.failed"));
     }
     Ok(())
 }
 
 async fn service_checks(root: Option<&Path>, checks: &mut Vec<Check>) -> Vec<SocketAddr> {
     let Some(root) = root else {
-        checks.push(Check::new(
-            "ipc",
-            Status::Skipped,
-            "The statistics directory is unavailable.",
-        ));
+        checks.push(Check::new("ipc", Status::Skipped, "doctor.ipc.skipped"));
         return Vec::new();
     };
     let Ok(discovery) = timeout(LOCAL_DEADLINE * 2, ipc::discover_read_only(root)).await else {
         checks.push(
-            Check::new("ipc", Status::Warn, "IPC discovery timed out.")
-                .suggest("Check that BKMSD and the stats directory are responsive."),
+            Check::new("ipc", Status::Warn, "doctor.ipc.timeout")
+                .suggest("doctor.ipc.timeout_suggestion"),
         );
         return Vec::new();
     };
     let count = discovery.snapshots.len();
     let issues = discovery.issues.len();
-    let detail = discovery
-        .issues
-        .first()
-        .map(|issue| format!(" First issue: {issue:?}."))
-        .unwrap_or_default();
     let status = if count > 0 && issues == 0 {
         Status::Ok
     } else {
         Status::Warn
     };
-    let message =
-        format!("{count} BKMSD process(es) confirmed over IPC, {issues} issue(s).{detail}");
+    let first_issue = discovery.issues.first().copied();
+    let key = if first_issue.is_some() {
+        "doctor.ipc.summary_with_issue"
+    } else {
+        "doctor.ipc.summary"
+    };
+    let mut message = Message::from(key)
+        .with("count", count)
+        .with("issues", issues);
+    if let Some(issue) = first_issue {
+        message.args.push(("issue", Argument::Issue(issue)));
+    }
     let mut listeners: Vec<_> = discovery
         .snapshots
         .into_iter()
@@ -207,10 +305,7 @@ async fn service_checks(root: Option<&Path>, checks: &mut Vec<Check>) -> Vec<Soc
         .collect();
     listeners.sort_unstable();
     listeners.dedup();
-    checks.push(
-        Check::new("ipc", status, message)
-            .suggest("Check the BKMSD service logs and statistics directory."),
-    );
+    checks.push(Check::new("ipc", status, message).suggest("doctor.ipc.suggestion"));
     listeners
 }
 
@@ -225,43 +320,46 @@ async fn listener_check(
             Ok(Ok(_))
         );
     let (status, message) = if !config_ok {
-        (Status::Skipped, "Loopback address required.".into())
+        (Status::Skipped, Message::from("doctor.listener.skipped"))
     } else if !reachable {
-        (Status::Fail, format!("TCP connection to {listen} failed."))
+        (
+            Status::Fail,
+            Message::from("doctor.listener.unreachable").with("listen", listen),
+        )
     } else if reported.contains(&listen) {
-        (Status::Ok, format!("BKMSD accepts TCP at {listen}."))
+        (
+            Status::Ok,
+            Message::from("doctor.listener.ready").with("listen", listen),
+        )
     } else {
         (
             Status::Warn,
-            format!("{listen} accepts TCP connections. BKMSD did not report it over IPC."),
+            Message::from("doctor.listener.unconfirmed").with("listen", listen),
         )
     };
-    let check = Check::new("proxy_listener", status, message)
-        .suggest("Verify the address and start bkmsd forward if needed.");
+    let check = Check::new("proxy_listener", status, message).suggest("doctor.listener.suggestion");
     (check, reachable)
 }
 
 fn storage_checks(settings: &Settings) -> (Option<PathBuf>, Vec<Check>) {
     use Status::{Fail, Ok as Pass, Warn};
-    let Ok(root) = paths::root(settings) else {
-        let check = Check::new("stats_directory", Fail, "Cannot resolve directory.")
-            .suggest("Check the stats directory setting and the user data directory.");
+    let Ok(root) = paths::root(settings, I18n::default()) else {
+        let check = Check::new("stats_directory", Fail, "doctor.directory.unresolved")
+            .suggest("doctor.directory.unresolved_suggestion");
         return (None, vec![check]);
     };
-    let directory = paths::prepare_dir(&root, false);
+    let directory = paths::prepare_dir(&root, false, I18n::default());
     let (status, message) = match directory {
         Ok(true) if crate::forward::ca::can_create(&root, false).is_ok() => {
-            (Pass, "Directory is private and writable.")
+            (Pass, "doctor.directory.ready")
         }
-        Ok(true) => (Fail, "Directory is private but cannot be written."),
-        Ok(false) => (Warn, "Directory has not been created."),
-        Err(_) => (Fail, "Directory is inaccessible or has unsafe permissions."),
+        Ok(true) => (Fail, "doctor.directory.read_only"),
+        Ok(false) => (Warn, "doctor.directory.absent"),
+        Err(_) => (Fail, "doctor.directory.unavailable"),
     };
     let ready = matches!(directory, Ok(true));
-    let mut checks = vec![
-        Check::new("stats_directory", status, message)
-            .suggest("Choose a user-owned private directory writable by BKMSD."),
-    ];
+    let mut checks =
+        vec![Check::new("stats_directory", status, message).suggest("doctor.directory.suggestion")];
     let db = ready.then(|| cli::database_info(&root));
     let check = if let Some(db) = db {
         let status = match db.state {
@@ -269,15 +367,12 @@ fn storage_checks(settings: &Settings) -> (Option<PathBuf>, Vec<Check>) {
             "absent" => Warn,
             _ => Fail,
         };
-        let message = format!("SQLite {} ({} bytes).", db.state, db.bytes);
-        Check::new("stats_database", status, message)
-            .suggest("Retry if SQLite is busy, then check BKMSD logs and database permissions.")
+        let message = Message::from("doctor.database.summary")
+            .with_text("state", cli::database_state_key(db.state))
+            .with("bytes", db.bytes);
+        Check::new("stats_database", status, message).suggest("doctor.database.suggestion")
     } else {
-        Check::new(
-            "stats_database",
-            Status::Skipped,
-            "Stats directory unavailable.",
-        )
+        Check::new("stats_database", Status::Skipped, "doctor.database.skipped")
     };
     checks.push(check);
     let space = root
@@ -290,15 +385,12 @@ fn storage_checks(settings: &Settings) -> (Option<PathBuf>, Vec<Check>) {
         _ => Warn,
     };
     let message = match space {
-        Some(bytes) => format!(
-            "{:.1} MiB available for statistics.",
-            bytes as f64 / 1_048_576.0
-        ),
-        None => "Available space could not be determined.".into(),
+        Some(bytes) => Message::from("doctor.disk_space.available")
+            .with("space", format_args!("{:.1}", bytes as f64 / 1_048_576.0)),
+        None => "doctor.disk_space.unknown".into(),
     };
     checks.push(
-        Check::new("stats_disk_space", status, message)
-            .suggest("Check the volume quota or free space on the statistics filesystem."),
+        Check::new("stats_disk_space", status, message).suggest("doctor.disk_space.suggestion"),
     );
     (ready.then_some(root), checks)
 }
@@ -312,12 +404,8 @@ fn ca_checks(custom: Option<PathBuf>) -> Vec<Check> {
     let automatic = custom.is_none();
     let Ok(dir) = custom.map(Ok).unwrap_or_else(trust::directory) else {
         return vec![
-            Check::new(
-                "ca_certificate",
-                Warn,
-                "Cannot resolve default CA directory.",
-            )
-            .suggest("Check the user data directory or configure forward.ca_dir."),
+            Check::new("ca_certificate", Warn, "doctor.ca.directory_unresolved")
+                .suggest("doctor.ca.directory_suggestion"),
         ];
     };
     let key = dir.join("ca.key");
@@ -334,99 +422,122 @@ fn ca_checks(custom: Option<PathBuf>) -> Vec<Check> {
         .and_then(|bytes| CertificateDer::from_pem_slice(&bytes).map_err(io::Error::other));
     let missing = matches!(&cert, Err(err) if err.kind() == io::ErrorKind::NotFound);
     let no_pair = unmanaged && missing && key_missing;
-    let scope = if automatic { "Default CA" } else { "Custom CA" };
+    let scope = if automatic {
+        "doctor.ca.default"
+    } else {
+        "doctor.ca.custom"
+    };
     let usable =
         !key_missing && cert.is_ok() && ca::LocalCa::open(&dir, true).is_ok_and(|ca| ca.is_some());
     let (status, message) = if no_pair {
-        (Skipped, "has no private key.")
+        (Skipped, "doctor.ca.no_key")
     } else if key_missing {
-        (Fail, "private key is missing.")
+        (Fail, "doctor.ca.missing_key")
     } else if usable
         || ca::private(&dir, true)
             .and_then(|_| ca::private(&key, false))
             .is_ok()
     {
-        (
-            Pass,
-            "directory and private key passed the permission checks.",
-        )
+        (Pass, "doctor.ca.permissions_passed")
     } else {
-        (
-            Fail,
-            "directory or private key has unsafe permissions or is inaccessible.",
-        )
+        (Fail, "doctor.ca.permissions_failed")
     };
     let mut checks = vec![
-        Check::new("ca_key_permissions", status, format!("{scope} {message}"))
-            .suggest("Check ownership and use private permissions for the CA directory and key."),
+        Check::new(
+            "ca_key_permissions",
+            status,
+            Message::from(message).with_text("scope", scope),
+        )
+        .suggest("doctor.ca.permissions_suggestion"),
     ];
     let cert_check = match &cert {
         Ok(cert) => certificate_check(scope, cert, usable),
         Err(_) if no_pair => Check::new(
             "ca_certificate",
             Warn,
-            format!("{scope} is not configured."),
+            Message::from("doctor.ca.not_configured").with_text("scope", scope),
         ),
-        Err(_) => Check::new("ca_certificate", Fail, format!("{scope} cannot be read.")),
+        Err(_) => Check::new(
+            "ca_certificate",
+            Fail,
+            Message::from("doctor.ca.unreadable").with_text("scope", scope),
+        ),
     };
-    checks.push(
-        cert_check.suggest("Check the system clock, then restore or renew the intended CA pair."),
-    );
+    checks.push(cert_check.suggest("doctor.ca.certificate_suggestion"));
     let (status, message) = match cert.as_ref().map(trust::trusted) {
-        Ok(Ok(true)) => (Pass, "is present in native TLS roots."),
-        Ok(Ok(false)) => (Warn, "is absent from native TLS roots."),
-        Ok(Err(_)) => (Warn, "could not be checked against native TLS roots."),
-        Err(_) => (Skipped, "trust check requires a certificate."),
+        Ok(Ok(true)) => (Pass, "doctor.ca.trusted"),
+        Ok(Ok(false)) => (Warn, "doctor.ca.untrusted"),
+        Ok(Err(_)) => (Warn, "doctor.ca.trust_unknown"),
+        Err(_) => (Skipped, "doctor.ca.trust_skipped"),
     };
     let trust_hint = if automatic {
-        "Run bkmsd ca install to configure default CA trust if HTTPS inspection is intended."
+        "doctor.ca.default_trust_suggestion"
     } else {
-        "Configure the intended client to trust the custom certificate if HTTPS inspection is intended."
+        "doctor.ca.custom_trust_suggestion"
     };
-    checks.push(Check::new("ca_trust", status, format!("{scope} {message}")).suggest(trust_hint));
+    checks.push(
+        Check::new(
+            "ca_trust",
+            status,
+            Message::from(message).with_text("scope", scope),
+        )
+        .suggest(trust_hint),
+    );
     if let Some(saved) = saved {
         let (status, message) = match saved.as_deref() {
-            Ok(b"off") => (Pass, "Automatic HTTPS inspection is disabled."),
+            Ok(b"off") => (Pass, "doctor.ca.automatic_off"),
             Ok(state)
                 if cert.is_ok_and(|cert| {
                     format!("{:x}", Sha256::digest(cert.as_ref())).as_bytes() == state
                 }) =>
             {
-                (Pass, "The saved default CA matches the certificate.")
+                (Pass, "doctor.ca.automatic_matches")
             }
-            Ok(state) if state.starts_with(b"pending-") => {
-                (Fail, "A managed CA trust change is pending.")
-            }
-            Ok(_) => (Fail, "The saved default CA selection cannot be verified."),
+            Ok(state) if state.starts_with(b"pending-") => (Fail, "doctor.ca.automatic_pending"),
+            Ok(_) => (Fail, "doctor.ca.automatic_unverified"),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                (Skipped, "No default CA selection is saved.")
+                (Skipped, "doctor.ca.automatic_absent")
             }
-            Err(_) => (Fail, "Saved default CA selection could not be read."),
+            Err(_) => (Fail, "doctor.ca.automatic_unreadable"),
         };
-        checks
-            .push(Check::new("ca_automatic", status, message).suggest(
-                "Restore the saved CA pair or retry bkmsd ca install or bkmsd ca remove.",
-            ));
+        checks.push(
+            Check::new("ca_automatic", status, message).suggest("doctor.ca.automatic_suggestion"),
+        );
     }
     checks
 }
 
-pub fn ca_summary(custom: Option<PathBuf>) -> Vec<(String, String)> {
+#[derive(Clone, Debug)]
+pub struct CaDiagnostic {
+    label: &'static str,
+    message: Message,
+}
+
+impl CaDiagnostic {
+    pub fn render(&self, i18n: I18n) -> (&'static str, String) {
+        (i18n.text(self.label), self.message.render(i18n))
+    }
+}
+
+pub fn ca_summary(custom: Option<PathBuf>) -> Vec<CaDiagnostic> {
     ca_checks(custom)
         .into_iter()
         .filter_map(|check| {
             let label = match check.id {
-                "ca_certificate" => "Certificate",
-                "ca_trust" => "CA trust",
-                "ca_key_permissions" => "CA key permissions",
+                "ca_certificate" => "doctor.ca.summary.certificate",
+                "ca_trust" => "doctor.ca.summary.trust",
+                "ca_key_permissions" => "doctor.ca.summary.key_permissions",
                 _ => return None,
             };
-            Some((label.to_owned(), check.message))
+            Some(CaDiagnostic {
+                label,
+                message: check.message,
+            })
         })
         .collect()
 }
 
-fn certificate_check(scope: &str, der: &[u8], usable: bool) -> Check {
+fn certificate_check(scope: &'static str, der: &[u8], usable: bool) -> Check {
     let (status, message) = if let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) {
         let now = OffsetDateTime::now_utc();
         let start = cert.validity().not_before.to_datetime();
@@ -434,25 +545,24 @@ fn certificate_check(scope: &str, der: &[u8], usable: bool) -> Check {
         if now < start || now >= end {
             (
                 Status::Fail,
-                format!("{scope} is outside its validity period ({start} to {end})."),
+                Message::from("doctor.ca.invalid_dates")
+                    .with("start", start)
+                    .with("end", end),
             )
         } else if !usable {
-            (
-                Status::Fail,
-                format!("{scope} and key cannot be loaded as a TLS signing pair."),
-            )
+            (Status::Fail, Message::from("doctor.ca.unusable_pair"))
         } else {
             let status = if end - now < time::Duration::days(30) {
                 Status::Warn
             } else {
                 Status::Ok
             };
-            (status, format!("{scope} expires at {end}."))
+            (status, Message::from("doctor.ca.expiry").with("end", end))
         }
     } else {
-        (Status::Fail, format!("{scope} certificate is malformed."))
+        (Status::Fail, Message::from("doctor.ca.malformed"))
     };
-    Check::new("ca_certificate", status, message)
+    Check::new("ca_certificate", status, message.with_text("scope", scope))
 }
 
 fn npm_checks(listen: SocketAddr) -> Vec<Check> {
@@ -464,7 +574,12 @@ fn npm_checks(listen: SocketAddr) -> Vec<Check> {
         "npm_config_https_proxy",
     ] {
         if let Some(value) = npm_env(key).and_then(|value| value.into_string().ok()) {
-            checks.extend(proxy_check(listen, "environment", key, &value));
+            checks.extend(proxy_check(
+                listen,
+                "doctor.npm.source_environment",
+                key,
+                &value,
+            ));
         }
     }
     let user = npm_env("npm_config_userconfig")
@@ -473,9 +588,9 @@ fn npm_checks(listen: SocketAddr) -> Vec<Check> {
     let project = env::current_dir().ok().map(|path| path.join(".npmrc"));
     let global = npm_env("npm_config_globalconfig").map(PathBuf::from);
     for (source, path) in [
-        ("project npm config", project),
-        ("user npm config", user),
-        ("global npm config", global),
+        ("doctor.npm.source_project", project),
+        ("doctor.npm.source_user", user),
+        ("doctor.npm.source_global", global),
     ] {
         let Some(path) = path else {
             continue;
@@ -492,16 +607,19 @@ fn npm_checks(listen: SocketAddr) -> Vec<Check> {
             })),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(_) => checks.push(
-                Check::new("npm_proxy", Status::Warn, format!("Cannot read {source}."))
-                    .suggest("Check the npm configuration file and its permissions."),
+                Check::new(
+                    "npm_proxy",
+                    Status::Warn,
+                    Message::from("doctor.npm.unreadable").with_text("source", source),
+                )
+                .suggest("doctor.npm.read_suggestion"),
             ),
         }
     }
     if checks.is_empty() {
         checks.push(
-            Check::new("npm_proxy", Status::Warn, "No npm proxy settings found.").suggest(
-                "Configure npm proxy and https-proxy to use the BKMSD listener if desired.",
-            ),
+            Check::new("npm_proxy", Status::Warn, "doctor.npm.absent")
+                .suggest("doctor.npm.absent_suggestion"),
         );
     }
     checks
@@ -511,7 +629,7 @@ fn npm_env(key: &str) -> Option<std::ffi::OsString> {
     env::var_os(key).or_else(|| env::var_os(key.to_ascii_uppercase()))
 }
 
-fn proxy_check(listen: SocketAddr, source: &str, key: &str, value: &str) -> Option<Check> {
+fn proxy_check(listen: SocketAddr, source: &'static str, key: &str, value: &str) -> Option<Check> {
     let value = value.trim().trim_matches(['\'', '"']);
     if value.is_empty() || value.eq_ignore_ascii_case("null") || value.eq_ignore_ascii_case("false")
     {
@@ -527,17 +645,20 @@ fn proxy_check(listen: SocketAddr, source: &str, key: &str, value: &str) -> Opti
             && url.username().is_empty()
             && url.password().is_none()
     });
-    let (status, detail) = if matches {
-        (Status::Ok, "matches the listener")
+    let (status, message) = if matches {
+        (Status::Ok, "doctor.npm.matches")
     } else {
-        (
-            Status::Warn,
-            "differs from the listener or needs authentication",
-        )
+        (Status::Warn, "doctor.npm.differs")
     };
     Some(
-        Check::new("npm_proxy", status, format!("{source} {key} {detail}."))
-            .suggest("Use the plain HTTP BKMSD loopback address if desired."),
+        Check::new(
+            "npm_proxy",
+            status,
+            Message::from(message)
+                .with_text("source", source)
+                .with("key", key),
+        )
+        .suggest("doctor.npm.address_suggestion"),
     )
 }
 

@@ -25,9 +25,9 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
-fn wide(path: &Path) -> Result<Vec<u16>> {
+fn wide(path: &Path, i18n: I18n) -> Result<Vec<u16>> {
     let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
-    ensure!(!value.contains(&0), "invalid statistics path");
+    ensure!(!value.contains(&0), i18n.text("cli.stats.path.invalid"));
     value.push(0);
     Ok(value)
 }
@@ -71,8 +71,8 @@ impl User {
     }
 }
 
-pub fn create(path: &Path) -> Result<()> {
-    let path = wide(path)?;
+pub fn create(path: &Path, i18n: I18n) -> Result<()> {
+    let path = wide(path, i18n)?;
     let user = User::current()?;
     // SAFETY: all Win32 buffers live until CreateDirectoryW returns and are correctly aligned.
     unsafe {
@@ -137,7 +137,7 @@ impl Drop for Descriptor {
     }
 }
 
-pub fn check(path: &Path, directory: bool) -> Result<()> {
+pub fn check(path: &Path, directory: bool, i18n: I18n) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
@@ -146,9 +146,9 @@ pub fn check(path: &Path, directory: bool) -> Result<()> {
             } else {
                 meta.is_file()
             },
-        "statistics path must be a regular file or directory"
+        i18n.text("cli.stats.path.regular_required")
     );
-    let path = wide(path)?;
+    let path = wide(path, i18n)?;
     let user = User::current()?;
     // SAFETY: Windows initializes the outputs on success; the descriptor owns the returned pointers.
     unsafe {
@@ -175,7 +175,7 @@ pub fn check(path: &Path, directory: bool) -> Result<()> {
                     || !directory
                         && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
                             || IsWellKnownSid(owner, WinLocalSystemSid) != 0)),
-            "statistics owner or DACL is not private to the current user"
+            i18n.text("cli.stats.path.dacl_owner")
         );
         let mut control = 0;
         let mut revision = 0;
@@ -192,7 +192,7 @@ pub fn check(path: &Path, directory: bool) -> Result<()> {
             ensure!(
                 header.AceType == 0
                     && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
-                "unexpected ACE in statistics DACL"
+                i18n.text("cli.stats.path.dacl_unexpected_ace")
             );
             let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
             let sid = (&raw const ace.SidStart).cast_mut().cast();
@@ -201,7 +201,7 @@ pub fn check(path: &Path, directory: bool) -> Result<()> {
                 current
                     || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
                     || IsWellKnownSid(sid, WinLocalSystemSid) != 0,
-                "statistics DACL grants access outside the current user"
+                i18n.text("cli.stats.path.dacl_access")
             );
             file_inherit |= current
                 && u32::from(header.AceFlags) & OBJECT_INHERIT_ACE != 0
@@ -209,11 +209,11 @@ pub fn check(path: &Path, directory: bool) -> Result<()> {
         }
         ensure!(
             !directory || control & SE_DACL_PROTECTED != 0,
-            "statistics directory requires a protected DACL"
+            i18n.text("cli.stats.path.dacl_protected")
         );
         ensure!(
             !directory || file_inherit,
-            "statistics directory requires current-user file inheritance"
+            i18n.text("cli.stats.path.dacl_inheritance")
         );
     }
     Ok(())
@@ -230,7 +230,7 @@ mod tests {
 
     fn fixture(path: &Path, file_inherit: bool) -> Result<()> {
         let user = User::current()?;
-        let path = wide(path)?;
+        let path = wide(path, I18n::default())?;
         // SAFETY: Both conversion APIs allocate their outputs. The descriptor
         // lives until directory creation completes and owns all ACL storage.
         unsafe {
@@ -278,17 +278,17 @@ mod tests {
         let root = tempfile::tempdir()?;
         let protected = root.path().join("private");
         fixture(&protected, true)?;
-        check(&protected, true)?;
+        check(&protected, true, I18n::default())?;
         create_database_file(&protected)?;
-        assert!(prepare(&protected, false)?);
+        assert!(prepare(&protected, false, I18n::default())?);
 
         let inherited = protected.join("inherited");
         fs::create_dir(&inherited)?;
-        assert!(check(&inherited, true).is_err());
+        assert!(check(&inherited, true, I18n::default()).is_err());
 
         let no_file_grant = root.path().join("directory-grant-only");
         fixture(&no_file_grant, false)?;
-        let error = check(&no_file_grant, true).unwrap_err();
+        let error = check(&no_file_grant, true, I18n::default()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "statistics directory requires current-user file inheritance"

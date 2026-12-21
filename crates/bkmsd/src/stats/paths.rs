@@ -1,4 +1,5 @@
 use super::config::Settings;
+use crate::i18n::I18n;
 use anyhow::{Context, Result, ensure};
 use std::{
     env, fs,
@@ -9,14 +10,14 @@ use std::{
 #[path = "paths_windows.rs"]
 mod platform;
 
-pub fn root(settings: &Settings) -> Result<PathBuf> {
+pub(crate) fn root(settings: &Settings, i18n: I18n) -> Result<PathBuf> {
     if let Some(path) = &settings.directory {
         return Ok(std::path::absolute(path)?);
     }
     if let Some(path) = env::var_os("BKMSD_STATS_DIR").map(PathBuf::from) {
         ensure!(
             path.is_absolute(),
-            "BKMSD_STATS_DIR requires an absolute path"
+            i18n.text("cli.stats.path.absolute_required")
         );
         return Ok(path);
     }
@@ -30,22 +31,22 @@ pub fn root(settings: &Settings) -> Result<PathBuf> {
     };
     Ok(base
         .filter(|path| path.is_absolute())
-        .context("missing user data directory")?
+        .context(i18n.text("cli.stats.path.user_data_missing"))?
         .join("bkmsd/stats"))
 }
 
 pub const DATABASE: &str = "traffic.sqlite3";
 
-pub fn prepare_dir(root: &Path, create: bool) -> Result<bool> {
+pub(crate) fn prepare_dir(root: &Path, create: bool, i18n: I18n) -> Result<bool> {
     match root.symlink_metadata() {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = root
                 .parent()
-                .context("missing statistics directory parent")?;
+                .context(i18n.text("cli.stats.path.parent_missing"))?;
             fs::create_dir_all(parent)?;
-            match platform::create(root) {
+            match platform::create(root, i18n) {
                 Ok(()) => {}
                 Err(error)
                     if error
@@ -57,12 +58,12 @@ pub fn prepare_dir(root: &Path, create: bool) -> Result<bool> {
         }
         Err(error) => return Err(error.into()),
     }
-    platform::check(root, true)?;
+    platform::check(root, true, i18n)?;
     Ok(true)
 }
 
-pub fn prepare(root: &Path, create: bool) -> Result<bool> {
-    if !prepare_dir(root, create)? {
+pub(crate) fn prepare(root: &Path, create: bool, i18n: I18n) -> Result<bool> {
+    if !prepare_dir(root, create, i18n)? {
         return Ok(false);
     }
     for name in [
@@ -72,7 +73,7 @@ pub fn prepare(root: &Path, create: bool) -> Result<bool> {
         "traffic.sqlite3-journal",
     ] {
         let path = root.join(name);
-        match platform::check(&path, false) {
+        match platform::check(&path, false, i18n) {
             Ok(()) => {}
             Err(error)
                 if error
@@ -94,9 +95,9 @@ pub fn create_database_file(root: &Path) -> Result<()> {
         options.mode(0o600);
     }
     match options.open(&path) {
-        Ok(_) => platform::check(&path, false),
+        Ok(_) => platform::check(&path, false, I18n::default()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            platform::check(&path, false)
+            platform::check(&path, false, I18n::default())
         }
         Err(error) => Err(error.into()),
     }
@@ -107,12 +108,12 @@ mod platform {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
-    pub fn create(path: &Path) -> Result<()> {
+    pub fn create(path: &Path, _i18n: I18n) -> Result<()> {
         fs::DirBuilder::new().mode(0o700).create(path)?;
         Ok(())
     }
 
-    pub fn check(path: &Path, directory: bool) -> Result<()> {
+    pub fn check(path: &Path, directory: bool, i18n: I18n) -> Result<()> {
         let meta = path.symlink_metadata()?;
         ensure!(
             if directory {
@@ -120,11 +121,11 @@ mod platform {
             } else {
                 meta.is_file()
             },
-            "statistics path must be a regular file or directory"
+            i18n.text("cli.stats.path.regular_required")
         );
         ensure!(
             meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0,
-            "statistics directory and files must be private to the current user"
+            i18n.text("cli.stats.path.private_required")
         );
         Ok(())
     }
@@ -139,15 +140,15 @@ mod tests {
     fn private_files_and_directories_only() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("stats");
-        assert!(!prepare(&root, false).unwrap());
-        assert!(prepare(&root, true).unwrap());
+        assert!(!prepare(&root, false, I18n::default()).unwrap());
+        assert!(prepare(&root, true, I18n::default()).unwrap());
         create_database_file(&root).unwrap();
-        assert!(prepare(&root, false).unwrap());
+        assert!(prepare(&root, false, I18n::default()).unwrap());
         let db = root.join(DATABASE);
         fs::remove_file(&db).unwrap();
         symlink(&root, db).unwrap();
-        assert!(prepare(&root, false).is_err());
+        assert!(prepare(&root, false, I18n::default()).is_err());
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(prepare_dir(&root, true).is_err());
+        assert!(prepare_dir(&root, true, I18n::default()).is_err());
     }
 }

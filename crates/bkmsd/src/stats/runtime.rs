@@ -39,7 +39,7 @@ impl Runtime {
         let Some(collector) = collector else {
             return runtime;
         };
-        let Ok(root) = paths::root(&collector.settings) else {
+        let Ok(root) = paths::root(&collector.settings, Default::default()) else {
             collector.set_storage(StorageState::Unavailable);
             return runtime;
         };
@@ -57,7 +57,7 @@ impl Runtime {
                 loop {
                     let prepared = tokio::task::spawn_blocking({
                         let root = root.clone();
-                        move || paths::prepare_dir(&root, true)
+                        move || paths::prepare_dir(&root, true, Default::default())
                     })
                     .await;
                     if *stopping.borrow() {
@@ -155,7 +155,7 @@ struct Save {
 }
 
 fn open(root: &Path, collector: &Collector) -> anyhow::Result<Store> {
-    paths::prepare(root, true)?;
+    paths::prepare(root, true, Default::default())?;
     let root = root.canonicalize()?;
     paths::create_database_file(&root)?;
     let mut store = Store::writer(&root.join(paths::DATABASE), collector.settings.max_db_mib)?;

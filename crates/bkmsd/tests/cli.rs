@@ -472,6 +472,30 @@ async fn informational_and_invalid_commands_do_not_read_stream_config() {
 }
 
 #[test]
+fn statistics_path_errors_use_the_requested_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let absolute_file = root.join("not-a-directory");
+    std::fs::write(&absolute_file, "").unwrap();
+    for (path, expected) in [
+        (
+            std::path::Path::new("relative"),
+            "BKMSD_STATS_DIR 必须是绝对路径",
+        ),
+        (absolute_file.as_path(), "统计路径必须是普通文件或目录"),
+    ] {
+        let result = help_process(root)
+            .env("BKMSD_STATS_DIR", path)
+            .args(["stats", "history", "--lang", "zh", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr).unwrap().contains(expected));
+    }
+}
+
+#[test]
 fn help_tolerates_bad_config_but_normal_execution_rejects_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

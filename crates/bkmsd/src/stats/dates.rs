@@ -3,6 +3,7 @@ use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use clap::ValueEnum;
 
 use super::store::Span;
+use crate::i18n::I18n;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Period {
@@ -15,45 +16,55 @@ pub enum Period {
 }
 
 impl Period {
-    pub fn range(self, from: Option<NaiveDate>, to: Option<NaiveDate>) -> Result<Span> {
+    pub fn range(self, from: Option<NaiveDate>, to: Option<NaiveDate>, i18n: I18n) -> Result<Span> {
         if from.is_some() || to.is_some() {
             ensure!(
                 from.zip(to).is_none_or(|(from, to)| from <= to),
-                "--from must precede --to"
+                i18n.text("cli.stats.date.order")
             );
             return span(
                 from,
-                to.map(|to| to.succ_opt().context("date is out of range"))
-                    .transpose()?,
+                to.map(|to| {
+                    to.succ_opt()
+                        .context(i18n.text("cli.stats.date.out_of_range"))
+                })
+                .transpose()?,
+                i18n,
             );
         }
         let today = Local::now().date_naive();
         let from = match self {
             Self::Today => today,
-            Self::Yesterday => today.pred_opt().context("date is out of range")?,
+            Self::Yesterday => today
+                .pred_opt()
+                .context(i18n.text("cli.stats.date.out_of_range"))?,
             Self::Week => today - chrono::Days::new(today.weekday().num_days_from_monday().into()),
             Self::Month => today.with_day(1).unwrap(),
             Self::Year => NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap(),
-            Self::Total => return span(None, None),
+            Self::Total => return span(None, None, i18n),
         };
         let to = if matches!(self, Self::Yesterday) {
             today
         } else {
-            today.succ_opt().context("date is out of range")?
+            today
+                .succ_opt()
+                .context(i18n.text("cli.stats.date.out_of_range"))?
         };
-        span(Some(from), Some(to))
+        span(Some(from), Some(to), i18n)
     }
 }
 
-fn span(from: Option<NaiveDate>, to: Option<NaiveDate>) -> Result<Span> {
+fn span(from: Option<NaiveDate>, to: Option<NaiveDate>, i18n: I18n) -> Result<Span> {
     Ok(Span {
-        from: from.map(|date| midnight(&Local, date)).transpose()?,
-        to: to.map(|date| midnight(&Local, date)).transpose()?,
+        from: from.map(|date| midnight(&Local, date, i18n)).transpose()?,
+        to: to.map(|date| midnight(&Local, date, i18n)).transpose()?,
     })
 }
 
-fn midnight(zone: &impl TimeZone, date: NaiveDate) -> Result<i64> {
-    let start = date.and_hms_opt(0, 0, 0).context("invalid calendar date")?;
+fn midnight(zone: &impl TimeZone, date: NaiveDate, i18n: I18n) -> Result<i64> {
+    let start = date
+        .and_hms_opt(0, 0, 0)
+        .context(i18n.text("cli.stats.date.invalid"))?;
     // Some zones skip midnight or even an entire date. Take the earliest valid instant.
     for minute in 0..=1440 {
         let Some(candidate) = start.checked_add_signed(chrono::Duration::minutes(minute)) else {
@@ -73,7 +84,7 @@ fn midnight(zone: &impl TimeZone, date: NaiveDate) -> Result<i64> {
             return Ok(value.timestamp());
         }
     }
-    anyhow::bail!("could not resolve local date boundary")
+    anyhow::bail!(i18n.text("cli.stats.date.boundary"))
 }
 
 pub fn display(timestamp: i64) -> String {
@@ -124,14 +135,14 @@ mod tests {
     #[test]
     fn day_boundary_can_skip_midnight() {
         let day = start().date();
-        let start = midnight(&MidnightShift, day).unwrap();
+        let start = midnight(&MidnightShift, day, I18n::default()).unwrap();
         assert_eq!(
             start,
             Utc.from_utc_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
                 .timestamp()
         );
         assert_eq!(
-            midnight(&MidnightShift, day.succ_opt().unwrap()).unwrap() - start,
+            midnight(&MidnightShift, day.succ_opt().unwrap(), I18n::default()).unwrap() - start,
             23 * 3600
         );
     }

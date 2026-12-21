@@ -1,4 +1,5 @@
 use super::model::Mode;
+use crate::i18n::I18n;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -36,40 +37,38 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn validate(&mut self, config_path: Option<&Path>) -> Result<()> {
-        ensure!(
-            (1..=60).contains(&self.flush_secs),
-            "stats.flush_secs must be 1–60"
-        );
-        ensure!(
-            (1..=15).contains(&self.sample_secs),
-            "stats.sample_secs must be 1–15"
-        );
-        ensure!(
-            (1..=3650).contains(&self.history_days),
-            "stats.history_days must be 1–3650"
-        );
-        ensure!(
-            (1..=3650).contains(&self.error_days),
-            "stats.error_days must be 1–3650"
-        );
-        ensure!(
-            (1..=3650).contains(&self.domain_days),
-            "stats.domain_days must be 1–3650"
-        );
-        ensure!(
-            (8..=16384).contains(&self.max_db_mib),
-            "stats.max_db_mib must be 8–16384"
-        );
+    pub(crate) fn validate(&mut self, config_path: Option<&Path>, i18n: I18n) -> Result<()> {
+        for (key, value, min, max) in [
+            ("stats.flush_secs", self.flush_secs, 1, 60),
+            ("stats.sample_secs", self.sample_secs, 1, 15),
+            ("stats.history_days", u64::from(self.history_days), 1, 3650),
+            ("stats.error_days", u64::from(self.error_days), 1, 3650),
+            ("stats.domain_days", u64::from(self.domain_days), 1, 3650),
+            ("stats.max_db_mib", u64::from(self.max_db_mib), 8, 16384),
+        ] {
+            ensure!(
+                (min..=max).contains(&value),
+                "{}",
+                i18n.format(
+                    "cli.config.stats_range",
+                    &[("key", &key), ("min", &min), ("max", &max)]
+                ),
+            );
+        }
         ensure!(
             self.exclude_domains.len() <= 128,
-            "stats.exclude_domains accepts up to 128 domains"
+            "{}",
+            i18n.text("cli.config.stats_domain_limit"),
         );
         for rule in &mut self.exclude_domains {
-            *rule = normalize_host(rule).context("invalid stats.exclude_domains entry")?;
+            *rule = normalize_host(rule).context(i18n.text("cli.config.stats_invalid_domain"))?;
         }
         if let Some(path) = &mut self.directory {
-            ensure!(!path.as_os_str().is_empty(), "empty stats.directory");
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "{}",
+                i18n.text("cli.config.stats_empty_directory")
+            );
             if let Some(base) = config_path.and_then(Path::parent) {
                 *path = base.join(&*path);
             }
@@ -143,7 +142,7 @@ mod tests {
             record_filenames: true,
             ..Settings::default()
         };
-        settings.validate(None).unwrap();
+        settings.validate(None, I18n::default()).unwrap();
         assert_eq!(
             settings.identity(Some("public.org"), Some("file.zip")),
             (None, None)

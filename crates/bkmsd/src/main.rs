@@ -385,7 +385,7 @@ fn parse_startup(mut args: Vec<OsString>) -> Result<(Cli, Settings, I18n)> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let (mut cli, mut settings, i18n) = parse_startup(std::env::args_os().collect())?;
-    settings.stats.validate(cli.config.as_deref())?;
+    settings.stats.validate(cli.config.as_deref(), i18n)?;
     if let Command::Forward { options, .. } = &mut cli.command {
         options.merge(std::mem::take(&mut settings.forward), cli.config.as_deref());
     }
@@ -402,18 +402,24 @@ async fn main() -> Result<()> {
         bail!("{}", i18n.text("cli.config.reporting_scope"));
     }
     match cli.command {
-        Command::Stats(options) => return stats::cli::run(options, settings.stats).await,
-        Command::Status { json } => return stats::cli::status(settings.stats, json).await,
+        Command::Stats(options) => return stats::cli::run(options, settings.stats, i18n).await,
+        Command::Status { json } => return stats::cli::status(settings.stats, json, i18n).await,
         Command::Doctor(options) => {
             let mut forward = forward::Options::default();
             forward.merge(settings.forward, cli.config.as_deref());
-            return stats::doctor::run(options, settings.stats, forward.listen, forward.ca_dir)
-                .await;
+            return stats::doctor::run(
+                options,
+                settings.stats,
+                forward.listen,
+                forward.ca_dir,
+                i18n,
+            )
+            .await;
         }
         Command::Tui { refresh_secs } => {
             let mut forward = forward::Options::default();
             forward.merge(settings.forward, cli.config.as_deref());
-            return stats::cli::tui(settings.stats, refresh_secs, forward.ca_dir).await;
+            return stats::cli::tui(settings.stats, refresh_secs, forward.ca_dir, i18n).await;
         }
         _ => {}
     }

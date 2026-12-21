@@ -17,7 +17,7 @@ use tokio_rustls::{
 };
 use url::{Position, Url};
 
-use super::{Check, Status};
+use super::{Check, Message, Status};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const HTTP_URL: &str = "http://example.com/";
@@ -61,13 +61,12 @@ async fn check_http(proxy: SocketAddr, url: Result<Url>) -> Check {
         Ok(response_status(code))
     };
     let (status, message) = bounded(probe).await.unwrap_or_else(failure);
-    Check::new(id, status, message)
-        .suggest("Verify the forward proxy and try a reachable endpoint with --http-url.")
+    Check::new(id, status, message).suggest("doctor.online.http_suggestion")
 }
 
 async fn check_https(proxy: SocketAddr, url: Result<Url>) -> (Check, Check) {
     let (https, range) = ("https_forwarding", "range");
-    let skipped = Check::new(range, Status::Skipped, "HTTPS test endpoint unavailable.");
+    let skipped = Check::new(range, Status::Skipped, "doctor.online.https_skipped");
     let Ok(url) = url else {
         return (invalid_url(https, "--https-url"), skipped);
     };
@@ -76,8 +75,7 @@ async fn check_https(proxy: SocketAddr, url: Result<Url>) -> (Check, Check) {
         let tls = tokio::task::spawn_blocking(connector).await??;
         https_probe(proxy, &url, tls, deadline).await
     };
-    let suggestion =
-        "Check the native CA trust and forward proxy, or try another endpoint with --https-url.";
+    let suggestion = "doctor.online.https_suggestion";
     match bounded(probe).await {
         Ok((code, result)) => {
             let (status, message) = response_status(code);
@@ -87,13 +85,13 @@ async fn check_https(proxy: SocketAddr, url: Result<Url>) -> (Check, Check) {
                     skipped,
                 );
             }
-            let message = format!("Verified TLS and received HTTP {}.", code.as_u16());
+            let message = Message::from("doctor.online.verified_tls").with("code", code.as_u16());
             let (range_status, range_message) =
-                result.unwrap_or_else(|_| failure("Invalid Range response body."));
+                result.unwrap_or_else(|_| failure("doctor.online.range_invalid_body"));
             (
                 Check::new(https, Status::Ok, message),
                 Check::new(range, range_status, range_message)
-                    .suggest("Try an origin with byte-range support via --https-url."),
+                    .suggest("doctor.online.range_suggestion"),
             )
         }
         Err(message) => {
@@ -104,7 +102,12 @@ async fn check_https(proxy: SocketAddr, url: Result<Url>) -> (Check, Check) {
 }
 
 fn invalid_url(id: &'static str, flag: &str) -> Check {
-    Check::new(id, Status::Fail, format!("Invalid endpoint supplied via {flag}.")).suggest("Use an absolute URL with the requested scheme and omit authentication, queries and fragments.")
+    Check::new(
+        id,
+        Status::Fail,
+        Message::from("doctor.online.invalid_url").with("flag", flag),
+    )
+    .suggest("doctor.online.url_suggestion")
 }
 
 fn connector() -> Result<TlsConnector> {
@@ -147,7 +150,7 @@ async fn https_probe(
         let code = response.status();
         let range = match tokio::time::timeout_at(deadline, range_status(response)).await {
             Ok(result) => result,
-            Err(_) => Ok(failure("Range body did not complete before the deadline.")),
+            Err(_) => Ok(failure("doctor.online.range_timeout")),
         };
         Ok((code, range))
     })
@@ -193,7 +196,7 @@ where
     }
 }
 
-type Outcome = (Status, String);
+type Outcome = (Status, Message);
 
 fn response_status(code: StatusCode) -> Outcome {
     let status = if code.is_success() || code.is_redirection() {
@@ -201,7 +204,10 @@ fn response_status(code: StatusCode) -> Outcome {
     } else {
         Status::Fail
     };
-    (status, format!("Endpoint returned HTTP {}.", code.as_u16()))
+    (
+        status,
+        Message::from("doctor.online.http_status").with("code", code.as_u16()),
+    )
 }
 
 async fn range_status(mut res: Response<Incoming>) -> Result<Outcome> {
@@ -217,7 +223,7 @@ async fn range_status(mut res: Response<Incoming>) -> Result<Outcome> {
         };
         return Ok((
             status,
-            format!("One-byte Range request returned HTTP {}.", code.as_u16()),
+            Message::from("doctor.online.range_status").with("code", code.as_u16()),
         ));
     }
     let headers = res.headers();
@@ -243,10 +249,7 @@ async fn range_status(mut res: Response<Incoming>) -> Result<Outcome> {
             .get(header::CONTENT_ENCODING)
             .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
     {
-        return Ok((
-            Status::Fail,
-            "The partial response had inconsistent Range headers.".into(),
-        ));
+        return Ok((Status::Fail, "doctor.online.range_headers".into()));
     }
     let body = res.body_mut();
     let mut bytes = 0;
@@ -261,24 +264,21 @@ async fn range_status(mut res: Response<Incoming>) -> Result<Outcome> {
     Ok(if bytes == 1 {
         (
             Status::Ok,
-            format!("Received byte 0 of {total} bytes (HTTP 206)."),
+            Message::from("doctor.online.range_success").with("total", total),
         )
     } else {
-        (
-            Status::Fail,
-            "The partial response did not contain exactly one byte.".into(),
-        )
+        (Status::Fail, "doctor.online.range_length".into())
     })
 }
 
 async fn bounded<T>(probe: impl Future<Output = Result<T>>) -> Result<T, &'static str> {
     match timeout(DEADLINE, probe).await {
         Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(_)) => Err("Connection, TLS validation or HTTP exchange failed."),
-        Err(_) => Err("Probe exceeded five seconds."),
+        Ok(Err(_)) => Err("doctor.online.exchange_failed"),
+        Err(_) => Err("doctor.online.timeout"),
     }
 }
 
-fn failure(message: &str) -> Outcome {
+fn failure(message: &'static str) -> Outcome {
     (Status::Fail, message.into())
 }

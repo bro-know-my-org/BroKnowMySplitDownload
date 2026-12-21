@@ -76,6 +76,7 @@ impl Sandbox {
         command
             .current_dir(self.root.path())
             .env("BKMSD_STATS_DIR", &self.default_directory)
+            .env("BKMSD_LANG", "en")
             .env("TOKIO_WORKER_THREADS", "2")
             .args(["--config", "service.toml"])
             .kill_on_drop(true);
@@ -717,4 +718,202 @@ async fn long_direct_download_is_discoverable_until_it_finishes() {
     assert_eq!(fs::read(stats.root.path().join("file.bin")).unwrap(), b"ab");
     assert_eq!(stats.totals("total").await["completed_tasks"], 1);
     assert!(stats.query("live").await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn statistics_localize_display_and_preserve_machine_output_and_clear_protection() {
+    let stats = Sandbox::new("detailed", true, "");
+    let origin = Origin::start(FILE_LEN, Fault::None).await;
+    let proxy = stats.start(None, false).await;
+    fetch(&proxy, &origin).await;
+    stats.wait_total("completed_tasks", 1).await;
+    proxy.stop().await;
+
+    for (args, english, chinese) in [
+        (&["stats", "total"][..], "completed tasks", "已完成任务数"),
+        (&["stats", "history"], "Completed", "已完成"),
+        (&["stats", "domains"], "requests", "次请求"),
+        (
+            &["stats", "errors"],
+            "No matching records",
+            "没有匹配的记录",
+        ),
+        (
+            &["stats", "live"],
+            "No online BKMSD monitor",
+            "没有在线的 BKMSD 监控实例",
+        ),
+        (
+            &["stats", "acceleration"],
+            "Observed outcomes",
+            "观测到的结果",
+        ),
+        (&["status"], "Database ready", "数据库就绪"),
+    ] {
+        for (language, expected) in [("en", english), ("zh", chinese)] {
+            let mut localized = vec!["--lang", language];
+            localized.extend_from_slice(args);
+            let output = stats.run(&localized).await;
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains(expected), "{args:?}, {language}: {stdout}");
+            assert!(output.stderr.is_empty(), "{args:?}, {language}");
+        }
+        let mut machine = args.to_vec();
+        machine.push("--json");
+        let mut chinese = vec!["--lang", "zh"];
+        chinese.extend_from_slice(&machine);
+        assert_eq!(
+            stats.run(&machine).await.stdout,
+            stats.run(&chinese).await.stdout
+        );
+    }
+
+    for format in ["csv", "json"] {
+        let args = [
+            "stats",
+            "export",
+            "--dataset",
+            "history",
+            "--format",
+            format,
+        ];
+        let english = stats.run(&args).await.stdout;
+        let mut chinese = vec!["--lang", "zh"];
+        chinese.extend(args);
+        assert!(!english.is_empty());
+        assert_eq!(english, stats.run(&chinese).await.stdout);
+    }
+
+    for (language, expected) in [("en", "confirmation required"), ("zh", "需要确认")] {
+        for extra in [None, Some("--json")] {
+            let result = stats
+                .cli()
+                .args(["--lang", language, "stats", "clear"])
+                .args(extra)
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+    }
+    assert_eq!(stats.totals("total").await["completed_tasks"], 1);
+    let cleared = stats
+        .run(&["--lang", "zh", "stats", "clear", "--yes"])
+        .await;
+    assert_eq!(
+        String::from_utf8(cleared.stdout).unwrap().trim_end(),
+        "已清理统计数据"
+    );
+    assert!(cleared.stderr.is_empty());
+    assert_eq!(stats.totals("total").await["completed_tasks"], 0);
+}
+
+#[tokio::test]
+async fn doctor_localizes_display_and_keeps_english_json_and_redaction() {
+    let stats = Sandbox::new("basic", true, "");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap();
+    let config = stats.root.path().join("service.toml");
+    let settings = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        format!("{settings}\n[forward]\nlisten='{listen}'\nca_dir='stats-private-ca'\n"),
+    )
+    .unwrap();
+    fs::write(
+        stats.root.path().join(".npmrc"),
+        "proxy=http://stats-private-user:stats-private-password@localhost:123\n",
+    )
+    .unwrap();
+
+    let mut documents = Vec::new();
+    for (language, expected_message, expected_error) in [
+        (
+            "en",
+            "Invalid endpoint supplied via --http-url.",
+            "doctor found failed checks",
+        ),
+        (
+            "zh",
+            "通过 --http-url 提供的端点无效。",
+            "诊断发现未通过的检查",
+        ),
+    ] {
+        for json in [false, true] {
+            let result = timeout(
+                LIMIT,
+                stats
+                    .cli()
+                    .env("http_proxy", "")
+                    .env("https_proxy", "")
+                    .env("npm_config_proxy", "")
+                    .env("npm_config_https_proxy", "")
+                    .env(
+                        "npm_config_userconfig",
+                        stats.root.path().join("missing-user-config"),
+                    )
+                    .env(
+                        "npm_config_globalconfig",
+                        stats.root.path().join("missing-global-config"),
+                    )
+                    .args([
+                        "--lang",
+                        language,
+                        "doctor",
+                        "--online",
+                        "--http-url",
+                        "http://example.invalid/stats-private-endpoint?q=x",
+                        "--https-url",
+                        "https://example.invalid/stats-private-endpoint#fragment",
+                    ])
+                    .args(json.then_some("--json"))
+                    .output(),
+            )
+            .await
+            .expect("doctor timed out")
+            .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert_private(&result.stdout);
+            assert_private(&result.stderr);
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(stderr.contains(expected_error), "{stderr}");
+            if json {
+                let mut doc: Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(doc["schema_version"], 1);
+                assert_eq!(doc["kind"], "doctor");
+                assert_eq!(doc["data"]["online"], true);
+                let checks = doc["data"]["checks"].as_array_mut().unwrap();
+                assert!(checks.contains(&serde_json::json!({
+                    "id": "http_forwarding", "status": "fail",
+                    "message": "Invalid endpoint supplied via --http-url.",
+                    "suggestion": "Use an absolute URL with the requested scheme and omit authentication, queries and fragments."
+                })));
+                assert!(checks.contains(&serde_json::json!({
+                    "id": "npm_proxy", "status": "warn",
+                    "message": "project npm config proxy differs from the listener or needs authentication.",
+                    "suggestion": "Use the plain HTTP BKMSD loopback address if desired."
+                })));
+                for check in checks {
+                    if check["id"] == "stats_disk_space" {
+                        let value = check["message"]
+                            .as_str()
+                            .unwrap()
+                            .strip_suffix(" MiB available for statistics.")
+                            .unwrap();
+                        assert!(value.parse::<f64>().is_ok(), "{check}");
+                        check["message"] = Value::Null;
+                    }
+                }
+                documents.push(doc);
+            } else {
+                let stdout = String::from_utf8(result.stdout).unwrap();
+                assert!(stdout.contains(expected_message), "{stdout}");
+            }
+        }
+    }
+    assert_eq!(documents[0], documents[1]);
 }

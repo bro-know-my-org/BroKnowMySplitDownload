@@ -6,6 +6,7 @@ pub mod dates;
 pub mod delivery;
 pub mod doctor;
 pub mod ipc;
+mod labels;
 pub mod model;
 pub mod paths;
 pub mod runtime;
