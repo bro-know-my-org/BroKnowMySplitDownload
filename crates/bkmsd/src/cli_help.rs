@@ -227,6 +227,28 @@ fn help_prefix(path: &[&str]) -> String {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn preferences_preserve_non_utf8_config_paths_in_both_argument_forms() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Exercise argument parsing without requiring the filesystem to accept this name.
+    let filename = OsStr::from_bytes(b"lang-\xff.toml");
+    let mut joined = OsString::from("--config=");
+    joined.push(filename);
+
+    for config_args in [
+        vec![OsString::from("--config"), filename.into()],
+        vec![joined],
+    ] {
+        let mut args = vec![OsString::from("bkmsd")];
+        args.extend(config_args);
+        args.extend(["status", "--help"].map(OsString::from));
+        let (_, config) = preferences(&args);
+        assert_eq!(config, Some(PathBuf::from(filename)));
+    }
+}
+
 #[test]
 fn both_catalogs_cover_the_entire_command_tree() {
     // describe_command visits every declared argument and subcommand.

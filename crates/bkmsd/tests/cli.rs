@@ -585,7 +585,17 @@ fn config_help_preserves_non_utf8_paths_in_both_argument_forms() {
 
     let dir = tempfile::tempdir().unwrap();
     let filename = OsStr::from_bytes(b"lang-\xff.toml");
-    std::fs::write(dir.path().join(filename), "[ui]\nlanguage='zh'\n").unwrap();
+    match std::fs::write(dir.path().join(filename), "[ui]\nlanguage='zh'\n") {
+        Ok(()) => {}
+        #[cfg(target_os = "macos")]
+        Err(error)
+            if rustix::io::Errno::from_io_error(&error) == Some(rustix::io::Errno::ILSEQ) =>
+        {
+            eprintln!("skipping non-UTF-8 config path check: the filesystem rejected the filename");
+            return;
+        }
+        Err(error) => panic!("failed to write non-UTF-8 config fixture: {error}"),
+    }
     let separate = help_process(dir.path())
         .arg("--config")
         .arg(filename)
@@ -600,9 +610,13 @@ fn config_help_preserves_non_utf8_paths_in_both_argument_forms() {
     let help = stdout(separate);
     assert_eq!(help, stdout(joined));
     assert!(help.contains("显示本机代理"));
+}
+
+#[test]
+fn language_flag_after_double_dash_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
     let output = help_process(dir.path())
-        .args(["status", "--"])
-        .arg(OsStr::from_bytes(b"--lang=zh"))
+        .args(["status", "--", "--lang=zh"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
